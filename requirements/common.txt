@@ -1,0 +1,16 @@
+# Shared runtime dependencies. Platform manifests add the appropriate PyTorch
+# and llama-cpp-python builds around this file.
+git+https://github.com/huggingface/diffusers.git@23b000433065e2d402080603d73544321d3bc82e
+transformers==5.13.0
+peft==0.19.1
+accelerate==1.14.0
+safetensors==0.8.0
+sentencepiece==0.2.1
+protobuf==5.29.6
+huggingface-hub==1.23.0
+optimum-quanto==0.2.7
+imgui-bundle==1.6.2
+Pillow==12.3.0
+opencv-python-headless==4.13.0.92
+reportlab==4.2.2
+setuptools==83.0.0

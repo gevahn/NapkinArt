@@ -1,0 +1,56 @@
+name: Signed Windows launcher
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-sign:
+    name: Build and Authenticode-sign
+    runs-on: windows-latest
+    timeout-minutes: 10
+    environment: release
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Build launcher
+        shell: pwsh
+        run: .\launcher\windows\build.ps1 -OutputPath .\dist\NapkinArt.exe
+
+      - name: Restore signing certificate
+        shell: pwsh
+        env:
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+        run: |
+          if (-not $env:SIGNING_CERTIFICATE_BASE64) {
+              throw "WINDOWS_SIGNING_CERTIFICATE_BASE64 is not configured."
+          }
+          [IO.File]::WriteAllBytes(
+              "$env:RUNNER_TEMP\napkin-art-signing.pfx",
+              [Convert]::FromBase64String($env:SIGNING_CERTIFICATE_BASE64)
+          )
+
+      - name: Sign and verify launcher
+        shell: pwsh
+        env:
+          NAPKIN_ART_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          .\launcher\windows\sign.ps1 `
+              -FilePath .\dist\NapkinArt.exe `
+              -CertificatePath "$env:RUNNER_TEMP\napkin-art-signing.pfx"
+
+      - name: Remove signing certificate
+        if: always()
+        shell: pwsh
+        run: Remove-Item -LiteralPath "$env:RUNNER_TEMP\napkin-art-signing.pfx" -Force -ErrorAction SilentlyContinue
+
+      - name: Upload signed launcher
+        uses: actions/upload-artifact@v7
+        with:
+          name: NapkinArt-windows-signed
+          path: dist/NapkinArt.exe
+          if-no-files-found: error

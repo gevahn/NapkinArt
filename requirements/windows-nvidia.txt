@@ -1,0 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.9.1+cu128
+-r common.txt
+llama-cpp-python==0.2.90

@@ -1,0 +1,14 @@
+{
+  "world_setting": {
+    "prose_card": "A compact fixture world for UI testing.",
+    "period": "1818",
+    "geography": "Fixture valley",
+    "register": "Literary",
+    "visual_tone": "Quiet test imagery",
+    "palette": "red, green, blue",
+    "notes": ""
+  },
+  "characters": {},
+  "locations": {},
+  "objects": {}
+}

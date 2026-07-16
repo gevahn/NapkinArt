@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def napkin_art_home() -> Path:
+    return Path(os.environ.get("NAPKIN_ART_HOME", Path.home() / ".napkin-art")).expanduser()
+
+
+def global_config_path() -> Path:
+    return napkin_art_home() / "models.json"
+
+
+@dataclass
+class LlmConfig:
+    backend: str = "llama_cpp"
+    model_path: str = "~/.napkin-art/models/llm/Qwen3-30B-A3B-Q4_K_M.gguf"
+    n_ctx: int = 32768
+    n_gpu_layers: int = -1
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "LlmConfig":
+        data = data or {}
+        return cls(
+            backend=str(data.get("backend", "llama_cpp")),
+            model_path=str(data.get("model_path", cls.model_path)),
+            n_ctx=int(data.get("n_ctx", 32768)),
+            n_gpu_layers=int(data.get("n_gpu_layers", -1)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "model_path": self.model_path,
+            "n_ctx": self.n_ctx,
+            "n_gpu_layers": self.n_gpu_layers,
+        }
+
+
+@dataclass(frozen=True)
+class LlmModelPreset:
+    key: str
+    label: str
+    backend: str
+    model_path: str
+    n_ctx: int
+    n_gpu_layers: int
+
+    def to_config(self) -> LlmConfig:
+        return LlmConfig(
+            backend=self.backend,
+            model_path=self.model_path,
+            n_ctx=self.n_ctx,
+            n_gpu_layers=self.n_gpu_layers,
+        )
+
+
+@dataclass
+class ImageBackendConfig:
+    type: str = "flux_local"
+    model_path: str | None = "~/.napkin-art/models/flux1-dev"
+    transformer_path: str | None = None
+    endpoint_url: str | None = None
+    api_key: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "ImageBackendConfig":
+        data = data or {}
+        return cls(
+            type=str(data.get("type", "flux_local")),
+            model_path=data.get("model_path", "~/.napkin-art/models/flux1-dev"),
+            transformer_path=data.get("transformer_path"),
+            endpoint_url=data.get("endpoint_url"),
+            api_key=data.get("api_key"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = {
+            "type": self.type,
+            "model_path": self.model_path,
+            "transformer_path": self.transformer_path,
+            "endpoint_url": self.endpoint_url,
+            "api_key": self.api_key,
+        }
+        return {key: value for key, value in payload.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class ImageModelPreset:
+    key: str
+    label: str
+    backend_type: str
+    model_path: str
+    transformer_path: str | None = None
+
+    def to_config(self) -> ImageBackendConfig:
+        return ImageBackendConfig(
+            type=self.backend_type,
+            model_path=self.model_path,
+            transformer_path=self.transformer_path,
+        )
+
+
+@dataclass(frozen=True)
+class ImageQualityPreset:
+    key: str
+    label: str
+    model_preset_key: str
+    description: str
+
+
+LLM_MODEL_PRESETS: tuple[LlmModelPreset, ...] = (
+    LlmModelPreset(
+        key="qwen2.5-0.5b-q2",
+        label="Qwen 2.5 0.5B GGUF Q2",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/qwen2.5-0.5b-instruct-q2_k.gguf",
+        n_ctx=2048,
+        n_gpu_layers=0,
+    ),
+    LlmModelPreset(
+        key="qwen3-0.6b-q8",
+        label="Qwen 3 0.6B GGUF Q8",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/Qwen3-0.6B-Q8_0.gguf",
+        n_ctx=4096,
+        n_gpu_layers=0,
+    ),
+    LlmModelPreset(
+        key="qwen2.5-1.5b-q4_k_m",
+        label="Qwen 2.5 1.5B GGUF Q4_K_M",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        n_ctx=4096,
+        n_gpu_layers=0,
+    ),
+    LlmModelPreset(
+        key="qwen2.5-3b-q4_k_m",
+        label="Qwen 2.5 3B GGUF Q4_K_M",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/qwen2.5-3b-instruct-q4_k_m.gguf",
+        n_ctx=4096,
+        n_gpu_layers=0,
+    ),
+    LlmModelPreset(
+        key="qwen2.5-3b-q4_k_m-gpu",
+        label="Qwen 2.5 3B GGUF Q4_K_M GPU",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/qwen2.5-3b-instruct-q4_k_m.gguf",
+        n_ctx=4096,
+        n_gpu_layers=-1,
+    ),
+    LlmModelPreset(
+        key="qwen3-30b-a3b-q4_k_m-gpu",
+        label="Qwen 3 30B-A3B GGUF Q4_K_M GPU",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/Qwen3-30B-A3B-Q4_K_M.gguf",
+        n_ctx=32768,
+        n_gpu_layers=-1,
+    ),
+    LlmModelPreset(
+        key="qwen2.5-7b-q3_k_m",
+        label="Qwen 2.5 7B GGUF Q3_K_M",
+        backend="llama_cpp",
+        model_path="~/.napkin-art/models/llm/qwen2.5-7b-instruct-q3_k_m.gguf",
+        n_ctx=4096,
+        n_gpu_layers=0,
+    ),
+    LlmModelPreset(
+        key="qwen2.5-7b-hf",
+        label="Qwen 2.5 7B Transformers",
+        backend="transformers",
+        model_path="~/.napkin-art/models/llm/qwen2.5-7b-instruct",
+        n_ctx=4096,
+        n_gpu_layers=0,
+    ),
+)
+
+
+IMAGE_MODEL_PRESETS: tuple[ImageModelPreset, ...] = (
+    ImageModelPreset(
+        key="sd-tiny",
+        label="Tiny SD smoke test",
+        backend_type="sd_local",
+        model_path="~/.napkin-art/models/sd/segmind-tiny-sd",
+    ),
+    ImageModelPreset(
+        key="illustrious-xl-v2",
+        label="Illustrious XL v2.0 Stable (SDXL)",
+        backend_type="sdxl_local",
+        model_path="~/.napkin-art/models/sdxl/Illustrious-XL-v2.0.safetensors",
+    ),
+    ImageModelPreset(
+        key="flux1-schnell-qint8",
+        label="FLUX.1 Schnell qint8 transformer",
+        backend_type="flux_local",
+        model_path="~/.napkin-art/models/flux1-schnell",
+        transformer_path="~/.napkin-art/models/flux1-schnell-transformer-qint8",
+    ),
+    ImageModelPreset(
+        key="flux1-schnell-full",
+        label="FLUX.1 Schnell full transformer",
+        backend_type="flux_local",
+        model_path="~/.napkin-art/models/flux1-schnell",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-9b",
+        label="FLUX.2 Klein 9B",
+        backend_type="flux2_klein_local",
+        model_path="~/.napkin-art/models/flux2-klein-9b",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-4b-int8",
+        label="FLUX.2 Klein 4B int8 all components",
+        backend_type="flux2_klein_4b_int8_local",
+        model_path="~/.napkin-art/models/flux2-klein-4b-int8",
+        transformer_path="~/.napkin-art/models/flux2-klein-4b-components",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-layerwise-fp8",
+        label="FLUX.2 Klein layerwise FP8 folder",
+        backend_type="flux2_klein_layerwise_fp8_local",
+        model_path="~/.napkin-art/models/flux2-klein-9b",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-fp8",
+        label="FLUX.2 Klein FP8 .safetensors checkpoint",
+        backend_type="flux2_klein_fp8_local",
+        model_path="~/.napkin-art/models/flux2-klein-9b-fp8",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-kv-fp8",
+        label="FLUX.2 Klein KV FP8 .safetensors checkpoint",
+        backend_type="flux2_klein_kv_fp8_local",
+        model_path="~/.napkin-art/models/flux2-klein-9b-kv-fp8",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-qint8",
+        label="FLUX.2 Klein qint8 local",
+        backend_type="flux2_klein_qint8_local",
+        model_path="~/.napkin-art/models/flux2-klein-kv-qint8-offload",
+    ),
+)
+
+
+IMAGE_QUALITY_PRESETS: tuple[ImageQualityPreset, ...] = (
+    ImageQualityPreset(
+        key="low",
+        label="Low",
+        model_preset_key="flux2-klein-4b-int8",
+        description="Fast 4B int8 previews with low VRAM pressure.",
+    ),
+    ImageQualityPreset(
+        key="high",
+        label="High",
+        model_preset_key="flux2-klein-layerwise-fp8",
+        description="Larger 9B FP8 previews when quality matters more than latency.",
+    ),
+)
+
+
+def _normalized_path(value: str | None) -> str:
+    if not value:
+        return ""
+    return str(Path(value).expanduser()).casefold()
+
+
+def get_image_model_preset(key: str) -> ImageModelPreset | None:
+    for preset in IMAGE_MODEL_PRESETS:
+        if preset.key == key:
+            return preset
+    return None
+
+
+def get_image_quality_preset(key: str) -> ImageQualityPreset | None:
+    for preset in IMAGE_QUALITY_PRESETS:
+        if preset.key == key:
+            return preset
+    return None
+
+
+def find_llm_preset(config: LlmConfig) -> LlmModelPreset | None:
+    model_path = _normalized_path(config.model_path)
+    for preset in LLM_MODEL_PRESETS:
+        if (
+            preset.backend == config.backend
+            and _normalized_path(preset.model_path) == model_path
+            and preset.n_ctx == config.n_ctx
+            and preset.n_gpu_layers == config.n_gpu_layers
+        ):
+            return preset
+    return None
+
+
+def find_image_model_preset(config: ImageBackendConfig) -> ImageModelPreset | None:
+    model_path = _normalized_path(config.model_path)
+    transformer_path = _normalized_path(config.transformer_path)
+    for preset in IMAGE_MODEL_PRESETS:
+        if (
+            preset.backend_type == config.type
+            and _normalized_path(preset.model_path) == model_path
+            and _normalized_path(preset.transformer_path) == transformer_path
+        ):
+            return preset
+    return None
+
+
+def find_image_quality_preset(config: ImageBackendConfig) -> ImageQualityPreset | None:
+    image_preset = find_image_model_preset(config)
+    if image_preset is None:
+        return None
+    for quality in IMAGE_QUALITY_PRESETS:
+        if quality.model_preset_key == image_preset.key:
+            return quality
+    return None
+
+
+@dataclass
+class GlobalConfig:
+    llm: LlmConfig = field(default_factory=LlmConfig)
+    image_backend: ImageBackendConfig = field(default_factory=ImageBackendConfig)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "GlobalConfig":
+        data = data or {}
+        return cls(
+            llm=LlmConfig.from_dict(data.get("llm")),
+            image_backend=ImageBackendConfig.from_dict(data.get("image_backend")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "llm": self.llm.to_dict(),
+            "image_backend": self.image_backend.to_dict(),
+        }
+
+
+def load_global_config() -> GlobalConfig:
+    path = global_config_path()
+    if not path.exists():
+        return GlobalConfig()
+    with path.open("r", encoding="utf-8-sig") as handle:
+        return GlobalConfig.from_dict(json.load(handle))
+
+
+def save_global_config(config: GlobalConfig) -> None:
+    path = global_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(config.to_dict(), handle, indent=2, ensure_ascii=False)
+        handle.write("\n")

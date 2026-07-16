@@ -1,0 +1,16 @@
+{
+  "generated_at": "2026-06-29T00:00:00Z",
+  "napkin_art_version": "0.1.0",
+  "world_setting": {
+    "prose_card": "A compact fixture world for UI testing.",
+    "period": "1818",
+    "geography": "Fixture valley",
+    "register": "Literary",
+    "visual_tone": "Quiet test imagery",
+    "palette": "red, green, blue",
+    "notes": ""
+  },
+  "characters": {},
+  "locations": {},
+  "objects": {}
+}

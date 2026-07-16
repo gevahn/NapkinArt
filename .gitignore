@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+.env
+.env.*
+.DS_Store
+Thumbs.db
+logs/
+NapkinArt.ini
+artifacts/
+rocm/
+Sample Project/
+Storyboard Sample Project/
+/Untitled Napkin Art Project*/
+models/*.safetensors
+models/Unconfirmed*.crdownload
+samples/**/images/cpu_smoke_preview.png
+samples/**/images/segmind_manual_preview.png
+samples/**/images/real_preview.png
+samples/**/images/ui_preview_*.png

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "timestamp": "2026-06-29T00:00:03Z",
+  "blurb": "Fixture vignette three is locked.",
+  "layers": {
+    "setting": "fixture world",
+    "location": "locked hill",
+    "character": "",
+    "action": "locked saved scene"
+  },
+  "image_prompt": "fixture locked green preview, painterly illustration",
+  "negative_prompt": "text, watermark",
+  "seed": 303,
+  "steps": 8,
+  "resolution": [16, 16],
+  "loras_active": [],
+  "is_preview": true
+}

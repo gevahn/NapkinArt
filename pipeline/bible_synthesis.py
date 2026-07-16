@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from bible.bible import Bible, Character, Location, WorldSetting
+from models.config import load_global_config
+from pipeline.llm import cached_text_llm, extract_json_object
+
+
+BIBLE_SYSTEM = """You build a detailed continuity bible and cast recurring characters for illustrated fiction.
+Preserve every character fact grounded in the manuscript. Never contradict an explicit age, ancestry, complexion,
+hair, eyes, body, clothing, relationship, period, or geography detail. When an identity-defining visual detail is
+missing, make one specific, plausible creative-design choice and keep it internally consistent. These invented
+details are continuity defaults for fictional illustration, not claims about real people. Do not rely on stereotypes.
+For every named recurring character, supply an approximate age, race or ethnicity, skin tone, detailed hair,
+eye color, and memorable facial features. Hair must include color plus length, texture, and style. Facial features
+should cover face shape and two or more stable traits such as brows, nose, mouth, freckles, scars, facial hair,
+makeup, or piercings. Make prompt_tokens a compact, complete identity lock containing those stable traits.
+Write natural prose blurbs for characters and locations. Do not copy long manuscript sentences."""
+
+
+BIBLE_SCHEMA: dict[str, Any] = {
+    "world_setting": {
+        "prose_card": "2-4 sentences of visual setting prose",
+        "period": "period or era",
+        "geography": "global geography",
+        "register": "literary/social register",
+        "visual_tone": "visual mood and composition notes",
+        "art_style": "visual art style if implied by the project or author note; otherwise blank",
+        "palette": "stable palette words",
+        "notes": "brief continuity notes",
+    },
+    "characters": [
+        {
+            "id": "snake_case_id",
+            "display_name": "Character Name",
+            "blurb": "2-4 prose sentences, visual and narrative role",
+            "approximate_age": "specific age or range such as late 20s",
+            "race_or_ethnicity": "specific fictional casting choice consistent with grounded facts and setting",
+            "skin_tone": "specific visible complexion",
+            "hair": "color, length, texture, hairline, and habitual style",
+            "eye_color": "specific eye color",
+            "facial_features": "face shape plus stable brows, nose, mouth, marks, facial hair, makeup, or piercings",
+            "prompt_tokens": "compact complete identity lock repeating all stable appearance details",
+            "first_appears": "chapter or passage label",
+        }
+    ],
+    "locations": [
+        {
+            "id": "snake_case_id",
+            "display_name": "Location Name",
+            "type": "city/interior/exterior/etc",
+            "physical": "prose physical description",
+            "prompt_tokens": "short visual tokens for image prompts",
+        }
+    ],
+}
+
+
+MAX_SYNTHESIZED_CHARACTERS = 32
+MAX_SYNTHESIZED_LOCATIONS = 32
+
+
+ENTITY_NAME_BLOCKLIST = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "but",
+    "chapter",
+    "during",
+    "everything",
+    "everyone",
+    "for",
+    "from",
+    "genevese",
+    "having",
+    "he",
+    "heaven",
+    "her",
+    "his",
+    "i",
+    "it",
+    "much",
+    "my",
+    "one",
+    "overjoyed",
+    "perhaps",
+    "providence",
+    "several",
+    "she",
+    "the",
+    "there",
+    "therefore",
+    "these",
+    "they",
+    "this",
+    "two",
+    "when",
+    "where",
+    "whether",
+    "while",
+    "with",
+}
+
+
+@dataclass
+class BibleSynthesisResult:
+    bible: Bible
+    source: str
+    note: str = ""
+
+
+def excerpt_text(text: str, max_words: int = 1800) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words])
+
+
+def representative_excerpts(text: str, max_words: int, max_excerpts: int = 6) -> list[str]:
+    """Sample the whole manuscript so later recurring characters are not omitted from the Bible."""
+    words = text.split()
+    if not words:
+        return []
+    if len(words) <= max_words:
+        return [" ".join(words)]
+    count = min(max_excerpts, max(2, (len(words) + max_words - 1) // max_words))
+    last_start = max(0, len(words) - max_words)
+    starts = [round(index * last_start / max(1, count - 1)) for index in range(count)]
+    return [" ".join(words[start : start + max_words]) for start in starts]
+
+
+def _clean_text(value: Any, max_chars: int = 900) -> str:
+    text = " ".join(str(value or "").split())
+    return text[:max_chars].strip()
+
+
+def _slug(value: str, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+    return slug or fallback
+
+
+def _unique_slug(existing: set[str], value: str, fallback: str) -> str:
+    base = _slug(value, fallback)
+    candidate = base
+    suffix = 2
+    while candidate in existing:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    existing.add(candidate)
+    return candidate
+
+
+def _is_valid_entity_name(value: str) -> bool:
+    normalized = _slug(value, "")
+    return bool(normalized) and normalized not in ENTITY_NAME_BLOCKLIST and len(value.strip()) > 2
+
+
+def _is_valid_person_name(value: str) -> bool:
+    if not _is_valid_entity_name(value):
+        return False
+    return not any(part in ENTITY_NAME_BLOCKLIST for part in _slug(value, "").split("_"))
+
+
+def _iter_entity_payload(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, dict):
+        items: list[dict[str, Any]] = []
+        for key, value in data.items():
+            if isinstance(value, dict):
+                item = dict(value)
+                item.setdefault("id", key)
+                items.append(item)
+        return items
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return []
+
+
+def bible_from_payload(payload: dict[str, Any]) -> Bible:
+    world_data = payload.get("world_setting") if isinstance(payload, dict) else {}
+    if isinstance(world_data, dict):
+        world = WorldSetting.from_dict(world_data)
+    else:
+        world = WorldSetting(prose_card=_clean_text(world_data))
+    bible = Bible(world_setting=world)
+
+    character_ids: set[str] = set()
+    for item in _iter_entity_payload(payload.get("characters")):
+        if len(bible.characters) >= MAX_SYNTHESIZED_CHARACTERS:
+            break
+        display_name = _clean_text(item.get("display_name") or item.get("name") or item.get("id"), 120)
+        if not _is_valid_person_name(display_name):
+            continue
+        character_id = _unique_slug(character_ids, _clean_text(item.get("id") or display_name, 120), "character")
+        bible.characters[character_id] = Character(
+            id=character_id,
+            display_name=display_name,
+            blurb=_clean_text(item.get("blurb") or item.get("description"), 900),
+            prompt_tokens=_clean_text(item.get("prompt_tokens") or item.get("visual_tokens"), 320),
+            approximate_age=_clean_text(item.get("approximate_age") or item.get("age"), 80),
+            race_or_ethnicity=_clean_text(
+                item.get("race_or_ethnicity") or item.get("race") or item.get("ethnicity"),
+                120,
+            ),
+            skin_tone=_clean_text(item.get("skin_tone") or item.get("complexion"), 120),
+            hair=_clean_text(item.get("hair") or item.get("hair_description"), 220),
+            eye_color=_clean_text(item.get("eye_color") or item.get("eyes"), 80),
+            facial_features=_clean_text(
+                item.get("facial_features") or item.get("distinguishing_features"),
+                260,
+            ),
+            first_appears=_clean_text(item.get("first_appears"), 120),
+        )
+
+    location_ids: set[str] = set()
+    for item in _iter_entity_payload(payload.get("locations")):
+        if len(bible.locations) >= MAX_SYNTHESIZED_LOCATIONS:
+            break
+        display_name = _clean_text(item.get("display_name") or item.get("name") or item.get("id"), 120)
+        if not _is_valid_entity_name(display_name):
+            continue
+        location_id = _unique_slug(location_ids, _clean_text(item.get("id") or display_name, 120), "location")
+        bible.locations[location_id] = Location(
+            id=location_id,
+            display_name=display_name,
+            type=_clean_text(item.get("type"), 120),
+            physical=_clean_text(item.get("physical") or item.get("description"), 900),
+            prompt_tokens=_clean_text(item.get("prompt_tokens") or item.get("visual_tokens"), 320),
+        )
+
+    return bible
+
+
+def _bible_has_content(bible: Bible) -> bool:
+    world = bible.world_setting
+    has_world = any(
+        getattr(world, field_name).strip()
+        for field_name in (
+            "prose_card",
+            "period",
+            "geography",
+            "register",
+            "visual_tone",
+            "art_style",
+            "palette",
+            "notes",
+        )
+    )
+    return has_world and (bool(bible.characters) or bool(bible.locations))
+
+
+def merge_bible_supplement(primary: Bible, supplement: Bible) -> Bible:
+    for field_name in ("prose_card", "period", "geography", "register", "visual_tone", "art_style", "palette", "notes"):
+        primary_value = getattr(primary.world_setting, field_name).strip()
+        supplement_value = getattr(supplement.world_setting, field_name)
+        if not primary_value or (field_name == "prose_card" and len(primary_value.split()) < 8):
+            setattr(primary.world_setting, field_name, supplement_value)
+
+    character_names = {character.display_name.casefold() for character in primary.characters.values()}
+    for character_id, character in supplement.characters.items():
+        existing = primary.characters.get(character_id)
+        if existing is None:
+            existing = next(
+                (
+                    item
+                    for item in primary.characters.values()
+                    if item.display_name.casefold() == character.display_name.casefold()
+                ),
+                None,
+            )
+        if existing is not None:
+            for field_name in (
+                "approximate_age",
+                "race_or_ethnicity",
+                "skin_tone",
+                "hair",
+                "eye_color",
+                "facial_features",
+                "prompt_tokens",
+                "first_appears",
+            ):
+                if not getattr(existing, field_name).strip():
+                    setattr(existing, field_name, getattr(character, field_name))
+            if len(existing.blurb.split()) < 12 and len(character.blurb.split()) > len(existing.blurb.split()):
+                existing.blurb = character.blurb
+            continue
+        primary.characters[character_id] = character
+        character_names.add(character.display_name.casefold())
+
+    location_names = {location.display_name.casefold() for location in primary.locations.values()}
+    for location_id, location in supplement.locations.items():
+        if location_id in primary.locations or location.display_name.casefold() in location_names:
+            continue
+        primary.locations[location_id] = location
+        location_names.add(location.display_name.casefold())
+
+    geography = primary.world_setting.geography.strip()
+    if geography:
+        geography_names = {part.strip().casefold() for part in geography.split(",") if part.strip()}
+        additions = [
+            location.display_name
+            for location in supplement.locations.values()
+            if location.display_name.casefold() not in geography_names
+        ]
+        if additions:
+            primary.world_setting.geography = ", ".join([geography, *additions])
+
+    return primary
+
+
+def synthesize_bible_with_llm(text: str) -> Bible:
+    config = load_global_config()
+    llm = cached_text_llm(config.llm)
+    context_size = max(1024, int(config.llm.n_ctx))
+    excerpt_words = 700 if context_size <= 2048 else 1200 if context_size <= 4096 else 1800
+    max_output_tokens = min(1400, max(512, context_size // 3))
+    excerpts = representative_excerpts(text, excerpt_words)
+    bible = Bible()
+    for excerpt_index, excerpt in enumerate(excerpts, start=1):
+        prompt = (
+            f"Read manuscript excerpt {excerpt_index} of {len(excerpts)} and return an illustration continuity Bible. "
+            "Ground plot, relationships, period, geography, and any stated appearance in the text. "
+            "For missing character appearance fields, make deliberate, plausible fictional casting choices that do not "
+            "contradict the text or use stereotypes. Never write unspecified for a named character's approximate_age, "
+            "race_or_ethnicity, skin_tone, hair, eye_color, or facial_features. "
+            "Return one JSON object with keys: world_setting, characters, locations. "
+            "world_setting needs prose_card, period, geography, register, visual_tone, art_style, palette, notes. "
+            "art_style should describe the image-making style only when project context implies it; do not default to painterly. "
+            "Every character needs id, display_name, blurb, approximate_age, race_or_ethnicity, skin_tone, hair, "
+            "eye_color, facial_features, prompt_tokens, and first_appears. Hair needs color, length, texture, and style. "
+            "prompt_tokens must repeat the complete stable identity in compact visual language. "
+            "Locations need id, display_name, type, physical, prompt_tokens.\n\n"
+            f"{excerpt}"
+        )
+        output = llm.complete(
+            prompt=prompt,
+            system_prompt=BIBLE_SYSTEM,
+            max_tokens=max_output_tokens,
+            temperature=0.0,
+        )
+        payload = extract_json_object(output)
+        chunk_bible = bible_from_payload(payload)
+        bible = merge_bible_supplement(bible, chunk_bible)
+    if not _bible_has_content(bible):
+        raise ValueError("LLM returned an empty illustration bible")
+    return bible
+
+
+def analyze_bible(text: str, use_llm: bool = True) -> BibleSynthesisResult:
+    if not use_llm:
+        return BibleSynthesisResult(
+            bible=Bible(),
+            source="disabled",
+            note="LLM Bible analysis is disabled; no heuristic fallback was used.",
+        )
+    try:
+        return BibleSynthesisResult(bible=synthesize_bible_with_llm(text), source="llm")
+    except Exception as exc:
+        return BibleSynthesisResult(
+            bible=Bible(),
+            source="failed",
+            note=str(exc),
+        )

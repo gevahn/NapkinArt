@@ -1,0 +1,28 @@
+{
+  "project_name": "Frankenstein Full Text",
+  "napkin_art_version": "0.1.0",
+  "mode": "illustrate",
+  "mode_options": {
+    "illustrate": {
+      "chapter_detection": "auto"
+    },
+    "storyboard": {
+      "input_format": "fountain"
+    }
+  },
+  "image_gen": {
+    "steps": 25,
+    "cfg_scale": 3.5,
+    "resolution": [
+      512,
+      512
+    ],
+    "suppress_explicit": true
+  },
+  "style": {
+    "suffix": "painterly watercolor illustration, muted palette, soft linework, storybook aesthetic",
+    "negative_base": "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry, artist name, deformed, disfigured, ugly, extra limbs, missing limbs, poorly drawn face, mutated, mutated hands, extra fingers, bad proportions, gross proportions, malformed limbs, missing arms, missing legs, extra arms, extra legs, fused fingers, long neck"
+  },
+  "loras_enabled": [],
+  "chapter_map": []
+}

@@ -1,0 +1,31 @@
+{
+  "project_name": "UI Fixture Project",
+  "napkin_art_version": "0.1.0",
+  "mode": "illustrate",
+  "mode_options": {
+    "illustrate": {
+      "chapter_detection": "manual"
+    },
+    "storyboard": {
+      "input_format": "fountain"
+    }
+  },
+  "image_gen": {
+    "steps": 8,
+    "cfg_scale": 1.0,
+    "suppress_explicit": true
+  },
+  "style": {
+    "suffix": "fixture illustration style",
+    "negative_base": "text, watermark"
+  },
+  "loras_enabled": [],
+  "chapter_map": [
+    {
+      "chapter": 1,
+      "title": "Fixture Chapter",
+      "folder": "ch01",
+      "source": "test fixture"
+    }
+  ]
+}

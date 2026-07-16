@@ -1,0 +1,4 @@
+# Install ROCm PyTorch first. See BUILD.md and scripts/check_rocm.py.
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/hip-radeon
+-r common.txt
+llama-cpp-python==0.3.32

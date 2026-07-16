@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "timestamp": "2026-06-29T00:00:02Z",
+  "blurb": "Fixture vignette one, current blue version.",
+  "layers": {
+    "setting": "fixture world",
+    "location": "test valley",
+    "character": "",
+    "action": "first current saved scene"
+  },
+  "image_prompt": "fixture blue preview, painterly illustration",
+  "negative_prompt": "text, watermark",
+  "seed": 101,
+  "steps": 8,
+  "resolution": [16, 16],
+  "loras_active": [],
+  "is_preview": true
+}

@@ -1,0 +1,7 @@
+Fixture Chapter
+
+The first fixture vignette has two saved image versions so the version navigator can move backward and forward without invoking a model.
+
+The second fixture vignette is intentionally pending and dirty. It gives the overview grid an ungenerated state to display.
+
+The third fixture vignette is locked and already has a saved preview. It verifies that locked cards remain visually protected.
