@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ComfyUI Workflow Inspector</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="app-header">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <div>
+          <p class="eyebrow">LOCAL METADATA TOOL</p>
+          <h1>ComfyUI Inspector</h1>
+        </div>
+        <button id="clear-button" class="quiet-button header-action" type="button" hidden>Clear</button>
+      </header>
+
+      <section class="intro" aria-labelledby="drop-title">
+        <label id="drop-zone" class="drop-zone" for="file-input" tabindex="0">
+          <input
+            id="file-input"
+            type="file"
+            multiple
+            accept=".png,.webp,.flac,.json,.latent,.safetensors"
+          >
+          <span class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" role="img">
+              <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14.5v3A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5v-3"/>
+            </svg>
+          </span>
+          <span class="drop-copy">
+            <strong id="drop-title">Drop an image or file</strong>
+            <span>from this tab, or choose one locally</span>
+          </span>
+          <span class="choose-pill">Choose files</span>
+        </label>
+
+        <div class="support-row">
+          <span>PNG</span><span>WebP</span><span>FLAC</span><span>JSON</span><span>LATENT</span>
+          <span class="privacy-note">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 7V5a3.5 3.5 0 0 1 7 0v2M3 7.5h10v7H3z"/></svg>
+            Files stay on this device
+          </span>
+        </div>
+      </section>
+
+      <section id="activity" class="activity" aria-live="polite" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="activity-copy">Inspecting…</span>
+      </section>
+
+      <section id="results" class="results" aria-label="Inspection results"></section>
+
+      <section id="empty-state" class="empty-state">
+        <div class="empty-rule"></div>
+        <p>Looks for the <code>workflow</code> graph and <code>prompt</code> API payload stored by ComfyUI.</p>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

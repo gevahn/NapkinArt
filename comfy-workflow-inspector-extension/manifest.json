@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "ComfyUI Workflow Inspector",
+  "version": "0.2.0",
+  "description": "Inspect local files for embedded ComfyUI workflows and API prompts.",
+  "minimum_chrome_version": "114",
+  "permissions": [
+    "sidePanel"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "Open ComfyUI Workflow Inspector"
+  },
+  "side_panel": {
+    "default_path": "popup.html"
+  }
+}
