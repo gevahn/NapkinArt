@@ -627,7 +627,7 @@ def main() -> int:
         "--llm",
         choices=sorted(LLM_MODELS),
         default="qwen2.5-0.5b-q2",
-        help="LLM to download and write into models.json.",
+        help="Separate LLM to download and write into models.json; ignored by the default shared-Qwen backend.",
     )
     parser.add_argument(
         "--image-backend",
@@ -644,8 +644,8 @@ def main() -> int:
             "flux2-klein-4b-int8",
             "illustrious-xl-v2",
         ],
-        default="sd",
-        help="Image backend model to download and write into models.json. Flux variants are much larger downloads.",
+        default="flux2-klein-base-shared-qwen",
+        help="Image backend to download and write into models.json (default: resident shared-Qwen FLUX.2 Base FP8).",
     )
     parser.add_argument(
         "--flux-transformer",
