@@ -13,6 +13,8 @@ from ._json import read_json, utc_now, write_json
 NAPKIN_ART_VERSION = "0.1.0"
 MAX_RECENT_PROJECTS = 10
 DEFAULT_TARGET_VIGNETTES_PER_CHAPTER = 10
+DEFAULT_IMAGE_SAMPLER = "res_multistep"
+IMAGE_SAMPLERS = {DEFAULT_IMAGE_SAMPLER, "flow_match_euler"}
 GENERIC_NEGATIVE_PROMPT = (
     "lowres, bad anatomy, malformed anatomy, anatomically impossible pose, bad hands, disconnected hands, "
     "reversed hands, hands attached to wrong arms, broken hand contact, dislocated joints, broken joints, "
@@ -34,6 +36,7 @@ class ImageGenSettings:
     steps: int = 25
     cfg_scale: float = 3.5
     resolution: tuple[int, int] = (512, 512)
+    sampler: str = DEFAULT_IMAGE_SAMPLER
     suppress_explicit: bool = True
 
     @classmethod
@@ -42,10 +45,14 @@ class ImageGenSettings:
         resolution = data.get("resolution", cls.resolution)
         if not isinstance(resolution, (list, tuple)) or len(resolution) != 2:
             resolution = cls.resolution
+        sampler = str(data.get("sampler", DEFAULT_IMAGE_SAMPLER)).strip().lower()
+        if sampler not in IMAGE_SAMPLERS:
+            sampler = DEFAULT_IMAGE_SAMPLER
         return cls(
             steps=int(data.get("steps", 25)),
             cfg_scale=float(data.get("cfg_scale", 3.5)),
             resolution=(int(resolution[0]), int(resolution[1])),
+            sampler=sampler,
             suppress_explicit=bool(data.get("suppress_explicit", True)),
         )
 
@@ -54,6 +61,7 @@ class ImageGenSettings:
             "steps": self.steps,
             "cfg_scale": self.cfg_scale,
             "resolution": list(self.resolution),
+            "sampler": self.sampler,
             "suppress_explicit": self.suppress_explicit,
         }
 
@@ -85,21 +93,34 @@ class Project:
     mode: str = "illustrate"
     mode_options: dict[str, Any] = field(default_factory=lambda: default_mode_options())
     image_gen: ImageGenSettings = field(default_factory=ImageGenSettings)
+    illustration_directions: str = ""
     style: StyleConfig = field(default_factory=StyleConfig)
     loras_enabled: list[str] = field(default_factory=list)
     chapter_map: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Project":
+        chapter_map = list(data.get("chapter_map", []))
+        illustration_directions = str(data.get("illustration_directions", ""))
+        if not illustration_directions.strip():
+            illustration_directions = next(
+                (
+                    str(entry.get("illustration_directions", ""))
+                    for entry in chapter_map
+                    if isinstance(entry, dict) and str(entry.get("illustration_directions", "")).strip()
+                ),
+                "",
+            )
         return cls(
             name=str(data.get("project_name", data.get("name", "Untitled Napkin Art Project"))),
             napkin_art_version=str(data.get("napkin_art_version", NAPKIN_ART_VERSION)),
             mode=str(data.get("mode", "illustrate")),
             mode_options=merge_mode_options(data.get("mode_options")),
             image_gen=ImageGenSettings.from_dict(data.get("image_gen")),
+            illustration_directions=illustration_directions,
             style=StyleConfig.from_dict(data.get("style")),
             loras_enabled=list(data.get("loras_enabled", [])),
-            chapter_map=list(data.get("chapter_map", [])),
+            chapter_map=chapter_map,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -109,6 +130,7 @@ class Project:
             "mode": self.mode,
             "mode_options": self.mode_options,
             "image_gen": self.image_gen.to_dict(),
+            "illustration_directions": self.illustration_directions,
             "style": self.style.to_dict(),
             "loras_enabled": self.loras_enabled,
             "chapter_map": self.chapter_map,

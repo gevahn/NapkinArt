@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -13,7 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from models.config import ImageBackendConfig, LlmConfig, load_global_config, napkin_art_home, save_global_config
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    SHARED_FLUX2_QWEN_LLM_BACKEND,
+    ImageBackendConfig,
+    LlmConfig,
+    load_global_config,
+    napkin_art_home,
+    save_global_config,
+)
 
 
 LLM_MODELS = {
@@ -78,6 +87,8 @@ SD_REPO = "segmind/tiny-sd"
 FLUX_REPO = "black-forest-labs/FLUX.1-schnell"
 FLUX_QINT8_TRANSFORMER_REPO = "cocktailpeanut/flux1-schnell-qint8"
 FLUX2_KLEIN_REPO = "black-forest-labs/FLUX.2-klein-9B"
+FLUX2_KLEIN_BASE_REPO = "black-forest-labs/FLUX.2-klein-base-9B"
+FLUX2_KLEIN_BASE_FP8_REPO = "black-forest-labs/FLUX.2-klein-base-9b-fp8"
 FLUX2_KLEIN_4B_REPO = "black-forest-labs/FLUX.2-klein-4B"
 FLUX2_KLEIN_4B_INT8_REPO = "aydin99/FLUX.2-klein-4B-int8"
 FLUX2_KLEIN_FP8_REPO = "black-forest-labs/FLUX.2-klein-9b-fp8"
@@ -125,6 +136,30 @@ FLUX2_KLEIN_COMPONENT_ALLOW_PATTERNS = [
     "vae/*",
     "README.md",
     "LICENSE.md",
+]
+FLUX2_KLEIN_SHARED_COMPONENT_ALLOW_PATTERNS = [
+    "model_index.json",
+    "scheduler/*",
+    "tokenizer/*",
+    "transformer/config.json",
+    "vae/*",
+    "README.md",
+    "LICENSE.md",
+]
+FLUX2_KLEIN_BASE_ALLOW_PATTERNS = [
+    "flux-2-klein-base-9b.safetensors",
+    "README.md",
+    "LICENSE*",
+    ".gitattributes",
+]
+FLUX2_KLEIN_BASE_FP8_ALLOW_PATTERNS = [
+    "flux-2-klein-base-9b-fp8.safetensors",
+    "README.md",
+    "LICENSE*",
+    ".gitattributes",
+]
+FLUX2_QWEN_BF16_ALLOW_PATTERNS = [
+    "text_encoder/*",
 ]
 FLUX2_KLEIN_FP8_ALLOW_PATTERNS = [
     "*.safetensors",
@@ -260,6 +295,10 @@ def default_image_path(home: Path, backend_name: str) -> Path:
         return home / "models" / "flux1-schnell"
     if backend_name == "flux2-klein":
         return home / "models" / "flux2-klein-9b"
+    if backend_name == "flux2-klein-base":
+        return home / "models" / "flux2-klein-base-9b"
+    if backend_name == "flux2-klein-base-shared-qwen":
+        return home / "models" / "flux2-klein-base-9b-fp8"
     if backend_name == "flux2-klein-4b-components":
         return home / "models" / "flux2-klein-4b-components"
     if backend_name == "flux2-klein-4b-int8":
@@ -387,6 +426,8 @@ def download_repo_files(repo_id: str, local_dir: Path, allow_patterns: list[str]
         if repo_id == FLUX2_KLEIN_KV_FP8_REPO
         else "flux2-klein-fp8"
         if repo_id == FLUX2_KLEIN_FP8_REPO
+        else "flux2-klein-base"
+        if repo_id == FLUX2_KLEIN_BASE_REPO
         else "flux2-klein"
         if repo_id == FLUX2_KLEIN_REPO
         else "flux2-klein-4b-int8"
@@ -468,6 +509,66 @@ def download_flux2_klein(home: Path, retries: int = 5) -> Path:
     )
 
 
+def download_flux2_klein_base(home: Path, retries: int = 5) -> tuple[Path, Path]:
+    # Base and distilled 9B share the non-transformer components. Reuse those
+    # files and download only the undistilled transformer checkpoint.
+    component_dir = default_image_path(home, "flux2-klein")
+    download_repo_files(
+        FLUX2_KLEIN_REPO,
+        component_dir,
+        FLUX2_KLEIN_COMPONENT_ALLOW_PATTERNS,
+        "FLUX.2 Klein components",
+        retries,
+    )
+    model_dir = default_image_path(home, "flux2-klein-base")
+    download_repo_files(
+        FLUX2_KLEIN_BASE_REPO,
+        model_dir,
+        FLUX2_KLEIN_BASE_ALLOW_PATTERNS,
+        "FLUX.2 Klein Base",
+        retries,
+    )
+    return model_dir, component_dir
+
+
+def download_flux2_klein_base_shared_qwen(home: Path, retries: int = 5) -> tuple[Path, Path]:
+    component_dir = default_image_path(home, "flux2-klein")
+    download_repo_files(
+        FLUX2_KLEIN_REPO,
+        component_dir,
+        FLUX2_KLEIN_SHARED_COMPONENT_ALLOW_PATTERNS,
+        "FLUX.2 Klein shared components",
+        retries,
+    )
+    download_repo_files(
+        FLUX2_KLEIN_REPO,
+        component_dir / "qwen_bf16",
+        FLUX2_QWEN_BF16_ALLOW_PATTERNS,
+        "FLUX.2 Qwen3 8B BF16 encoder",
+        retries,
+    )
+    from pipeline.qwen_fp8_checkpoint import convert_qwen_bf16_to_native_fp8
+
+    bf16_source = component_dir / "qwen_bf16" / "text_encoder"
+    fp8_target = component_dir / "qwen_fp8_native" / "text_encoder"
+    conversion = convert_qwen_bf16_to_native_fp8(bf16_source, fp8_target)
+    print(
+        "Converted shared Qwen to persisted native FP8: "
+        f"{conversion.fp8_linears} linears, {conversion.output_bytes / 1024**3:.2f} GiB"
+    )
+    if (component_dir / "qwen_bf16").is_dir():
+        shutil.rmtree(component_dir / "qwen_bf16")
+    model_dir = default_image_path(home, "flux2-klein-base-shared-qwen")
+    download_repo_files(
+        FLUX2_KLEIN_BASE_FP8_REPO,
+        model_dir,
+        FLUX2_KLEIN_BASE_FP8_ALLOW_PATTERNS,
+        "FLUX.2 Klein Base FP8",
+        retries,
+    )
+    return model_dir, component_dir
+
+
 def download_flux2_klein_fp8(home: Path, retries: int = 5, kv: bool = False) -> Path:
     backend_name = "flux2-klein-kv-fp8" if kv else "flux2-klein-fp8"
     repo_id = FLUX2_KLEIN_KV_FP8_REPO if kv else FLUX2_KLEIN_FP8_REPO
@@ -534,6 +635,8 @@ def main() -> int:
             "sd",
             "flux",
             "flux2-klein",
+            "flux2-klein-base",
+            "flux2-klein-base-shared-qwen",
             "flux2-klein-layerwise-fp8",
             "flux2-klein-fp8",
             "flux2-klein-kv-fp8",
@@ -563,9 +666,10 @@ def main() -> int:
     image_path = default_image_path(home, args.image_backend)
     flux_transformer_path: Path | None = default_flux_transformer_path(home) if args.image_backend == "flux" else None
     skip_image = args.skip_image or args.skip_sd
+    shared_qwen_pipeline = args.image_backend == "flux2-klein-base-shared-qwen"
 
     try:
-        if not args.skip_llm:
+        if not args.skip_llm and not shared_qwen_pipeline:
             model = LLM_MODELS[args.llm]
             model_item = model.get("file", model.get("folder", "snapshot"))
             print(f"Downloading LLM: {model['repo']}/{model_item}")
@@ -588,6 +692,23 @@ def main() -> int:
                 image_path = download_flux2_klein(home, retries=max(1, args.retries))
                 flux_transformer_path = None
                 print(f"FLUX.2 Klein path: {image_path}")
+            elif args.image_backend == "flux2-klein-base-shared-qwen":
+                print(f"Downloading FLUX.2 Klein Base FP8 model: {FLUX2_KLEIN_BASE_FP8_REPO}")
+                print(f"Downloading official Qwen3 8B BF16 source for native FP8 conversion: {FLUX2_KLEIN_REPO}")
+                image_path, flux_transformer_path = download_flux2_klein_base_shared_qwen(
+                    home,
+                    retries=max(1, args.retries),
+                )
+                print(f"FLUX.2 Klein Base FP8 path: {image_path}")
+                print(f"FLUX.2 Klein component path: {flux_transformer_path}")
+            elif args.image_backend == "flux2-klein-base":
+                print(f"Downloading FLUX.2 Klein Base model: {FLUX2_KLEIN_BASE_REPO}")
+                image_path, flux_transformer_path = download_flux2_klein_base(
+                    home,
+                    retries=max(1, args.retries),
+                )
+                print(f"FLUX.2 Klein Base path: {image_path}")
+                print(f"FLUX.2 Klein component path: {flux_transformer_path}")
             elif args.image_backend == "flux2-klein-layerwise-fp8":
                 print(f"Downloading FLUX.2 Klein model for layerwise FP8: {FLUX2_KLEIN_REPO}")
                 image_path = download_flux2_klein(home, retries=max(1, args.retries))
@@ -629,7 +750,7 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    if not args.skip_llm:
+    if not args.skip_llm and not shared_qwen_pipeline:
         model = LLM_MODELS[args.llm]
         config.llm = LlmConfig(
             backend=str(model["backend"]),
@@ -642,6 +763,8 @@ def main() -> int:
             "sd": "sd_local",
             "flux": "flux_local",
             "flux2-klein": "flux2_klein_local",
+            "flux2-klein-base": "flux2_klein_base_local",
+            "flux2-klein-base-shared-qwen": SHARED_FLUX2_QWEN_IMAGE_BACKEND,
             "flux2-klein-layerwise-fp8": "flux2_klein_layerwise_fp8_local",
             "flux2-klein-fp8": "flux2_klein_fp8_local",
             "flux2-klein-kv-fp8": "flux2_klein_kv_fp8_local",
@@ -653,9 +776,24 @@ def main() -> int:
             type=backend_type,
             model_path=str(image_path),
             transformer_path=str(flux_transformer_path)
-            if args.image_backend in {"flux", "flux2-klein-4b-int8"} and flux_transformer_path
+            if args.image_backend in {
+                "flux",
+                "flux2-klein-base",
+                "flux2-klein-base-shared-qwen",
+                "flux2-klein-4b-int8",
+            }
+            and flux_transformer_path
             else None,
         )
+        if shared_qwen_pipeline:
+            if flux_transformer_path is None:
+                raise RuntimeError("Shared Qwen pipeline did not resolve its FLUX.2 component folder.")
+            config.llm = LlmConfig(
+                backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+                model_path=str(flux_transformer_path),
+                n_ctx=8192,
+                n_gpu_layers=-1,
+            )
     save_global_config(config)
     print(f"Wrote config: {home / 'models.json'}")
     return 0

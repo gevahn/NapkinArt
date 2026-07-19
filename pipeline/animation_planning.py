@@ -139,8 +139,8 @@ def motion_plan_with_llm(
 ) -> AnimationMotionPlan:
     total = _phase_count(phase_count)
     if llm is None:
-        from models.config import load_global_config
         from pipeline.llm import cached_text_llm
+        from pipeline.model_lifecycle import runtime_config as load_global_config
 
         llm = cached_text_llm(load_global_config().llm)
 

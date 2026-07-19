@@ -109,6 +109,13 @@ def load_napkin_art_fonts() -> None:
         hello_imgui.imgui_default_settings.load_default_font_with_font_awesome_icons()
     else:
         imgui.get_io().font_default = FONTS.ui
+    try:
+        from models.config import load_global_config
+
+        imgui.get_io().font_global_scale = load_global_config().ui.text_scale
+    except Exception:
+        # A malformed preference must not prevent the app window from opening.
+        imgui.get_io().font_global_scale = 1.0
 
 
 def manuscript_uses_serif(project: object) -> bool:

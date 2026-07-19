@@ -13,7 +13,7 @@ from pipeline.preview_pipeline import normalize_flux_prompt_prose
 
 PORTRAIT_SIZE = 128
 PORTRAIT_COUNT = 4
-PORTRAIT_STEPS = 4
+PORTRAIT_STEPS = 25
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,8 @@ class PortraitGenerationJob:
     style_context: str = ""
     seed: int = 1
     count: int = PORTRAIT_COUNT
+    steps: int = PORTRAIT_STEPS
+    sampler: str = "res_multistep"
 
 
 @dataclass(frozen=True)
@@ -106,7 +108,8 @@ def generate_portrait_candidates(job: PortraitGenerationJob) -> PortraitGenerati
             output_path=path,
             width=PORTRAIT_SIZE,
             height=PORTRAIT_SIZE,
-            steps=PORTRAIT_STEPS,
+            steps=max(1, int(job.steps)),
+            sampler=job.sampler,
         )
         paths.append(path)
     return PortraitGenerationResult(character_id=job.character_id, candidate_paths=paths, prompt=prompt)

@@ -6,10 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bible.bible import Bible, Location, WorldSetting
+from bible.bible import Bible, Character, Location, WorldSetting
 from bible.lora_registry import LoraEntry, compute_sha256, save_registry
 from bible.project import init_project_folder
-from models.config import GlobalConfig, ImageBackendConfig, LlmConfig
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    SHARED_FLUX2_QWEN_LLM_BACKEND,
+    GlobalConfig,
+    ImageBackendConfig,
+    LlmConfig,
+)
 from pipeline import llm as llm_module
 from pipeline.preview_pipeline import (
     PreviewTextBatchRequest,
@@ -24,6 +30,7 @@ from pipeline.preview_pipeline import (
     normalize_negative_prompt,
     normalize_image_prompt,
     prepare_preview_text_batch,
+    prompt_llm_requires_image_backend_release,
     preview_llm_cache_is_loaded,
     remove_desired_terms_from_negative_prompt,
     run_preview_pipeline,
@@ -39,6 +46,20 @@ from pipeline.preview_pipeline import (
 
 
 class BlurbTranslationTests(unittest.TestCase):
+    def test_paired_shared_qwen_never_requires_text_image_eviction(self) -> None:
+        llm = LlmConfig(
+            backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+            model_path="shared-components",
+        )
+        image = ImageBackendConfig(
+            type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+            model_path="base-model",
+            transformer_path="shared-components",
+        )
+
+        self.assertFalse(prompt_llm_requires_image_backend_release(llm, image))
+        self.assertFalse(image_generation_requires_text_llm_release(llm, image))
+
     def _frankenstein_bible(self) -> Bible:
         return Bible(
             world_setting=WorldSetting(
@@ -188,6 +209,7 @@ class BlurbTranslationTests(unittest.TestCase):
             scene_blurb="Victor works feverishly in his study while a storm gathers outside.",
             bible_context="World: early nineteenth-century Europe; palette: warm candlelit browns",
             llm=llm,
+            illustration_directions="Focus on action and the physical strain in Victor's posture.",
         )
 
         self.assertIn("leans over", prompt)
@@ -209,6 +231,8 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertNotIn("Include period-accurate clothing, setting, architecture, props, light, palette", llm.prompt)
         self.assertIn("affirmatively as blank, decorative, or unreadable", llm.prompt)
         self.assertIn("assign every limb to its owner", llm.prompt)
+        self.assertIn("Optional illustration directions (emphasis only)", llm.prompt)
+        self.assertIn("Focus on action and the physical strain", llm.prompt)
         self.assertGreaterEqual(llm.max_tokens, 340)
         self.assertGreater(llm.temperature, 0.15)
 
@@ -308,6 +332,7 @@ class BlurbTranslationTests(unittest.TestCase):
                 index=0,
                 passage="She stood beside the door and listened.",
                 fallback_prompt="woman by door, painterly illustration",
+                illustration_directions="Focus on mood and the narrow setting.",
             )
         ]
 
@@ -317,16 +342,20 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("woman waiting", payloads[0]["positive_prompt"])
         self.assertIn("hand and head fixed", payloads[0]["animation_prompt"])
         self.assertEqual(payloads[0]["negative_prompt"], "")
-        self.assertIn("subject", llm.system_prompt)
-        self.assertIn("affirmative physical constraints", llm.system_prompt)
-        self.assertIn("animation motion", llm.system_prompt)
-        self.assertIn("Separate action from setting and location", llm.system_prompt)
-        self.assertIn("Return one entry for every input scene index", llm.prompt)
+        self.assertIn("Silently analyze each scene", llm.system_prompt)
+        self.assertIn("affirmative anatomy and contact constraints", llm.system_prompt)
+        self.assertIn("two or three coherent low-amplitude motion channels", llm.system_prompt)
+        self.assertIn("Return one complete entry for every exact input index", llm.prompt)
         self.assertIn("Scene index: 0", llm.prompt)
-        self.assertIn('"animation_motion": ""', llm.prompt)
-        self.assertGreaterEqual(llm.max_tokens, 700)
+        self.assertIn("positive_prompt", llm.prompt)
+        self.assertIn("aspect_ratio", llm.prompt)
+        self.assertIn("exactly portrait or landscape", llm.prompt)
+        self.assertIn("Scene Bible continuity", llm.prompt)
+        self.assertIn("Optional illustration directions (emphasis only", llm.prompt)
+        self.assertIn("Focus on mood and the narrow setting.", llm.prompt)
+        self.assertEqual(llm.max_tokens, 512)
 
-    def test_batch_scene_text_uses_structured_plan_then_renders_with_required_setting(self) -> None:
+    def test_batch_scene_text_renders_once_with_required_setting_and_blocking(self) -> None:
         class PlanningLLM:
             def __init__(self) -> None:
                 self.calls = 0
@@ -343,22 +372,14 @@ class BlurbTranslationTests(unittest.TestCase):
                 self.calls += 1
                 self.prompts.append(prompt)
                 self.system_prompts.append(system_prompt)
-                if self.calls == 1:
-                    return (
-                        '{"scenes":[{"index":0,"subject":"a tense woman","action":"reaches for a door",'
-                        '"aspect_ratio":"portrait",'
-                        '"pose":"standing in profile","left_hand":"on the latch","right_hand":"at her side",'
-                        '"setting":"a narrow stone hallway","location":"a Geneva townhouse",'
-                        '"lighting":"cold window light",'
-                        '"camera_angle":"shoulder-height three-quarter view from her right",'
-                        '"camera_composition":"medium side view",'
-                        '"subject_blocking":"woman in the right midground facing left",'
-                        '"depth_staging":"doorframe close in the left foreground, dark stairwell behind her"}]}'
-                    )
                 return (
-                    '{"scenes":[{"index":0,"blurb":"A tense woman reaches for a door.",'
-                    '"positive_prompt":"A tense woman reaches for a door in medium side view. Her left hand grips '
-                    'the latch while her right hand hangs at her side.","negative_prompt":"empty scene"}]}'
+                    '{"scenes":[{"index":0,"aspect_ratio":"portrait",'
+                    '"blurb":"A tense woman reaches for a door in a narrow stone hallway of a Geneva townhouse.",'
+                    '"positive_prompt":"A tense woman reaches for a door in a narrow stone hallway of a Geneva '
+                    'townhouse, seen from a shoulder-height three-quarter view in a medium side shot. She stands in the right '
+                    'midground facing left while the doorframe fills the left foreground; her left hand grips the '
+                    'latch and her right hand hangs at her side.","animation_prompt":"The candle flame leans a few '
+                    'pixels screen-right while its local light shifts faintly across the door."}]}'
                 )
 
         llm = PlanningLLM()
@@ -374,13 +395,11 @@ class BlurbTranslationTests(unittest.TestCase):
             llm=llm,
         )
 
-        self.assertEqual(llm.calls, 2)
-        self.assertIn("Do not write the final blurb or image prompt", llm.system_prompts[0])
-        self.assertIn("scene-specific Bible details", llm.system_prompts[1])
-        self.assertIn('"bible_continuity"', llm.prompts[1])
-        self.assertNotIn('"style_continuity"', llm.prompts[1])
-        self.assertNotIn("art style:", llm.prompts[1])
-        self.assertNotIn("palette:", llm.prompts[1])
+        self.assertEqual(llm.calls, 1)
+        self.assertIn("never emit the analysis", llm.system_prompts[0])
+        self.assertIn("Scene Bible continuity", llm.prompts[0])
+        self.assertNotIn("art style:", llm.prompts[0])
+        self.assertNotIn("palette:", llm.prompts[0])
         self.assertIn("Geneva townhouse", payloads[0]["positive_prompt"])
         self.assertIn("stone hallway", payloads[0]["positive_prompt"])
         self.assertIn("Geneva townhouse", payloads[0]["blurb"])
@@ -468,8 +487,12 @@ class BlurbTranslationTests(unittest.TestCase):
                 system_prompt: str = "",
                 max_tokens: int = 512,
                 temperature: float = 0.2,
+                progress_callback=None,
             ) -> str:
                 self.calls += 1
+                if progress_callback is not None:
+                    progress_callback(0, max_tokens)
+                    progress_callback(max_tokens // 2, max_tokens)
                 return (
                     '{"scenes": ['
                     '{"index": 0, "blurb": "Victor bends over brass instruments in his Geneva study.", '
@@ -497,11 +520,19 @@ class BlurbTranslationTests(unittest.TestCase):
         ]
 
         fake_llm = FakeLLM()
+        progress_events: list[tuple[int, str, str, int | None, int | None]] = []
         with patch(
             "pipeline.preview_pipeline.load_global_config",
             return_value=GlobalConfig(image_backend=ImageBackendConfig(type="sd_local")),
         ):
-            texts = prepare_preview_text_batch(requests, bible=self._frankenstein_bible(), llm=fake_llm)
+            texts = prepare_preview_text_batch(
+                requests,
+                bible=self._frankenstein_bible(),
+                llm=fake_llm,
+                progress_callback=lambda index, progress: progress_events.append(
+                    (index, progress.phase, progress.label, progress.current, progress.total)
+                ),
+            )
 
         self.assertEqual(sorted(texts), [0, 1])
         self.assertEqual(fake_llm.calls, 1)
@@ -509,6 +540,125 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("Elizabeth sitting near a tall window", texts[1].prompt)
         self.assertIn("early nineteenth-century Europe", texts[0].prompt)
         self.assertEqual(texts[1].negative_prompt, "")
+        self.assertTrue(
+            any(
+                phase == "llm_render"
+                and "304/608 tokens" in label
+                and current == 52
+                and total == 100
+                for _index, phase, label, current, total in progress_events
+            )
+        )
+        self.assertTrue(any(phase == "text_done" and current == 100 for _, phase, _, current, _ in progress_events))
+
+    def test_shared_scene_text_uses_one_parallel_sequence_per_scene(self) -> None:
+        class FakeParallelLLM:
+            supports_parallel_completions = True
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self.prompts: list[str] = []
+
+            def complete_batch(
+                self,
+                prompts: list[str],
+                *,
+                system_prompt: str = "",
+                max_tokens: int = 512,
+                temperature: float = 0.2,
+                progress_callback=None,
+            ) -> list[str]:
+                self.calls += 1
+                self.prompts = prompts
+                if progress_callback is not None:
+                    progress_callback(max_tokens, max_tokens * len(prompts))
+                return [
+                    '{"scenes":[{"index":0,"aspect_ratio":"portrait",'
+                    '"blurb":"Victor adjusts brass instruments in his Geneva study.",'
+                    '"positive_prompt":"Victor adjusts brass instruments in his Geneva study from a low '
+                    'three-quarter portrait view, his left hand steadying the glassware and his right hand '
+                    'turning a copper dial.","animation_prompt":"The dial turns slightly clockwise."}]}',
+                    '{"scenes":[{"index":1,"aspect_ratio":"landscape",'
+                    '"blurb":"Elizabeth sews beside the tall parlor window.",'
+                    '"positive_prompt":"Elizabeth sews beside the tall parlor window in a landscape view, '
+                    'her left hand holding the cloth while her right guides the needle.",'
+                    '"animation_prompt":"The curtain edge shifts gently screen-left."}]}',
+                ]
+
+        requests = [
+            PreviewTextBatchRequest(
+                index=0,
+                passage="Victor worked late among instruments in Geneva.",
+                fallback_prompt="Victor in study, painterly illustration",
+            ),
+            PreviewTextBatchRequest(
+                index=1,
+                passage="Elizabeth sat by the window with her work.",
+                fallback_prompt="Elizabeth by window, painterly illustration",
+            ),
+        ]
+        llm = FakeParallelLLM()
+
+        with patch(
+            "pipeline.preview_pipeline.load_global_config",
+            return_value=GlobalConfig(image_backend=ImageBackendConfig(type="sd_local")),
+        ):
+            texts = prepare_preview_text_batch(requests, bible=self._frankenstein_bible(), llm=llm)
+
+        self.assertEqual(llm.calls, 1)
+        self.assertEqual(len(llm.prompts), 2)
+        self.assertIn("Scene index: 0", llm.prompts[0])
+        self.assertNotIn("Scene index: 1", llm.prompts[0])
+        self.assertIn("Scene index: 1", llm.prompts[1])
+        self.assertNotIn("Scene index: 0", llm.prompts[1])
+        self.assertEqual(sorted(texts), [0, 1])
+        self.assertIn("Victor adjusts brass instruments", texts[0].prompt)
+        self.assertIn("Elizabeth sews beside", texts[1].prompt)
+
+    def test_parallel_scene_text_retries_only_the_malformed_sequence(self) -> None:
+        class PartiallyFailingParallelLLM:
+            supports_parallel_completions = True
+
+            def __init__(self) -> None:
+                self.batch_calls = 0
+                self.single_calls = 0
+
+            def complete_batch(self, prompts: list[str], **_kwargs) -> list[str]:
+                self.batch_calls += 1
+                return [
+                    '{"scenes":[{"index":0,"aspect_ratio":"landscape",'
+                    '"blurb":"Victor works at the study table.",'
+                    '"positive_prompt":"Victor works at the study table in a landscape-oriented 4:3 canvas.",'
+                    '"animation_prompt":"The lamp flame shifts slightly."}]}',
+                    "not valid JSON",
+                ]
+
+            def complete(self, prompt: str, **_kwargs) -> str:
+                self.single_calls += 1
+                self.assert_prompt = prompt
+                return (
+                    '{"scenes":[{"index":1,"aspect_ratio":"portrait",'
+                    '"blurb":"Elizabeth sews beside the window.",'
+                    '"positive_prompt":"Elizabeth sews beside the window in a portrait-oriented 3:4 canvas.",'
+                    '"animation_prompt":"The curtain edge moves screen-left."}]}'
+                )
+
+        llm = PartiallyFailingParallelLLM()
+        requests = [
+            PreviewTextBatchRequest(index=0, passage="Victor worked at the table.", fallback_prompt="Victor."),
+            PreviewTextBatchRequest(index=1, passage="Elizabeth sewed by the window.", fallback_prompt="Elizabeth."),
+        ]
+
+        with patch(
+            "pipeline.preview_pipeline.load_global_config",
+            return_value=GlobalConfig(image_backend=ImageBackendConfig(type="sd_local")),
+        ):
+            texts = prepare_preview_text_batch(requests, bible=self._frankenstein_bible(), llm=llm)
+
+        self.assertEqual(llm.batch_calls, 1)
+        self.assertEqual(llm.single_calls, 1)
+        self.assertIn("Scene index: 1", llm.assert_prompt)
+        self.assertEqual(sorted(texts), [0, 1])
 
     def test_manual_prompt_batch_skips_llm_even_without_animation_prompt(self) -> None:
         class FailingLLM:
@@ -537,6 +687,88 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertEqual(texts[0].prompt, "Keep this exact hand-edited prompt.")
         self.assertTrue(texts[0].animation_prompt)
         reset_backend.assert_not_called()
+
+    def test_refresh_text_replaces_old_generated_blurb_prompt_and_motion(self) -> None:
+        class RefreshLLM:
+            def __init__(self) -> None:
+                self.prompt = ""
+
+            def complete(
+                self,
+                prompt: str,
+                system_prompt: str = "",
+                max_tokens: int = 512,
+                temperature: float = 0.2,
+            ) -> str:
+                self.prompt = prompt
+                return (
+                    '{"scenes":[{"index":0,"aspect_ratio":"landscape",'
+                    '"blurb":"A newly parsed woman opens the study door.",'
+                    '"positive_prompt":"A newly parsed woman opens the study door from a shoulder-height '
+                    'three-quarter view in a landscape-oriented 4:3 canvas. Her left hand meets the brass latch '
+                    'while her right hand steadies the frame.",'
+                    '"animation_prompt":"The curtain shifts four pixels screen-right while local window light '
+                    'moves faintly across the door."}]}'
+                )
+
+        request = PreviewTextBatchRequest(
+            index=0,
+            passage="She opened the study door.",
+            fallback_prompt="OLD GENERATED PROMPT THAT MUST BE CLEARED",
+            scene_blurb="OLD GENERATED BLURB THAT MUST BE CLEARED.",
+            scene_animation_prompt="OLD GENERATED MOTION THAT MUST BE CLEARED.",
+            refresh_text=True,
+        )
+        llm = RefreshLLM()
+
+        with patch(
+            "pipeline.preview_pipeline.load_global_config",
+            return_value=GlobalConfig(image_backend=ImageBackendConfig(type="sd_local")),
+        ):
+            texts = prepare_preview_text_batch([request], bible=self._frankenstein_bible(), llm=llm)
+
+        self.assertIn("newly parsed woman", texts[0].blurb.lower())
+        self.assertIn("newly parsed woman", texts[0].prompt.lower())
+        self.assertIn("curtain shifts", texts[0].animation_prompt.lower())
+        self.assertNotIn("OLD GENERATED", llm.prompt)
+
+    def test_refresh_text_preserves_manual_prompt_but_replaces_generated_blurb(self) -> None:
+        class RefreshLLM:
+            def __init__(self) -> None:
+                self.prompt = ""
+
+            def complete(self, prompt: str, **_kwargs) -> str:
+                self.prompt = prompt
+                return (
+                    '{"scenes":[{"index":0,"aspect_ratio":"portrait",'
+                    '"blurb":"A newly parsed figure pauses beside the window.",'
+                    '"positive_prompt":"A replacement prompt the manual editor must not receive.",'
+                    '"animation_prompt":"The curtain edge shifts three pixels screen-left."}]}'
+                )
+
+        manual_prompt = "Keep this hand-authored camera and composition exactly."
+        llm = RefreshLLM()
+        request = PreviewTextBatchRequest(
+            index=0,
+            passage="The figure paused beside the window.",
+            fallback_prompt=manual_prompt,
+            scene_blurb="OLD BLURB MUST BE CLEARED.",
+            preserve_prompt=True,
+            refresh_text=True,
+            aspect_ratio="landscape",
+        )
+
+        with patch(
+            "pipeline.preview_pipeline.load_global_config",
+            return_value=GlobalConfig(image_backend=ImageBackendConfig(type="sd_local")),
+        ):
+            texts = prepare_preview_text_batch([request], bible=self._frankenstein_bible(), llm=llm)
+
+        self.assertEqual(texts[0].prompt, manual_prompt)
+        self.assertIn("newly parsed figure", texts[0].blurb.lower())
+        self.assertEqual(texts[0].aspect_ratio, "landscape")
+        self.assertNotIn("OLD BLURB", llm.prompt)
+        self.assertIn(manual_prompt.rstrip("."), llm.prompt)
 
     def test_normalize_negative_prompt_strips_prose_and_generic_terms(self) -> None:
         negative = normalize_negative_prompt(
@@ -1173,6 +1405,7 @@ class BlurbTranslationTests(unittest.TestCase):
 
     def test_run_preview_pipeline_sends_strengthened_style_prompt(self) -> None:
         bible = self._frankenstein_bible()
+        bible.characters["victor"] = Character(id="victor", display_name="Victor")
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = Path(temp_dir) / "preview.png"
             with (
@@ -1210,12 +1443,9 @@ class BlurbTranslationTests(unittest.TestCase):
 
         prompt = blurb_to_fallback_prompt(blurb, "fallback, painterly illustration, soft light")
 
-        self.assertIn("tense", prompt)
-        self.assertIn("dusky hallway", prompt)
-        self.assertIn("visible body language", prompt)
-        self.assertIn("active narrative moment", prompt)
-        self.assertIn("motivated light grounded in the visible setting", prompt)
-        self.assertNotIn("source-grounded illustration style", prompt)
+        self.assertEqual(prompt, blurb)
+        self.assertNotIn("visible body language", prompt)
+        self.assertNotIn("book illustration composition", prompt)
 
     def test_generic_fallback_prompt_uses_scene_blurb_before_generation(self) -> None:
         generic_prompt = (

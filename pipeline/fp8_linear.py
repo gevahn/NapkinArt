@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 from typing import Iterable
 
@@ -17,13 +18,41 @@ _DEFAULT_TARGET_PATTERNS = (
     r"^transformer_blocks\.\d+\.ff(_context)?\.",
     r"^single_transformer_blocks\.\d+\.attn\.",
 )
+_SCALED_MM_MINIMUM_ROWS: dict[tuple[int, str], int] = {}
 
+
+def _decode_scale_cache_enabled() -> bool:
+    from pipeline.qwen_cudagraph import qwen_cudagraph_enabled
+
+    enabled_values = {"1", "true", "yes", "on"}
+    return (
+        os.environ.get("NAPKIN_ART_FP8_DECODE_SCALE_CACHE", "").strip().lower() in enabled_values
+        or qwen_cudagraph_enabled()
+    )
+
+
+def _decode_scale_margin() -> float:
+    try:
+        return max(1.0, float(os.environ.get("NAPKIN_ART_FP8_DECODE_SCALE_MARGIN", "1.10")))
+    except ValueError:
+        return 1.10
+
+
+def _scaled_mm_minimum_rows(torch: object, device: str) -> int:
+    return _SCALED_MM_MINIMUM_ROWS.get((id(torch), device), 16)
 
 def _amax_scale(tensor: object, torch: object, fp8_dtype: object) -> object:
     max_value = torch.amax(tensor.detach().abs()).float()
-    if not torch.isfinite(max_value) or float(max_value.item()) == 0.0:
-        return torch.ones((), device=tensor.device, dtype=torch.float32)
-    return torch.clamp(max_value / torch.finfo(fp8_dtype).max, min=1.0e-12)
+    # Keep scale validation on-device. Calling bool() or .item() on this
+    # scalar forces a GPU -> CPU synchronization; autoregressive Qwen decode
+    # invokes this helper for every FP8 projection, turning one token into
+    # hundreds of command-queue stalls.
+    scale = torch.clamp(max_value / torch.finfo(fp8_dtype).max, min=1.0e-12)
+    return torch.where(
+        torch.isfinite(max_value) & (max_value > 0.0),
+        scale,
+        torch.ones_like(scale),
+    )
 
 
 class ScaledMMFP8Linear:
@@ -45,40 +74,66 @@ class ScaledMMFP8Linear:
                 *,
                 compute_dtype: object,
                 storage_dtype: object,
+                weight_scale: object | None = None,
+                input_scale: object | None = None,
             ) -> None:
                 if weight.ndim != 2:
                     raise ValueError(f"FP8 linear weight must be 2D, got shape {tuple(weight.shape)}.")
                 in_features = int(weight.shape[1])
                 out_features = int(weight.shape[0])
-                super().__init__(
-                    in_features,
-                    out_features,
-                    bias=bias is not None,
-                    device=weight.device,
-                    dtype=compute_dtype,
-                )
+                # Initialize the Module directly instead of nn.Linear so a
+                # prequantized checkpoint never allocates a full-size BF16
+                # parameter before replacing it with its FP8 storage.
+                torch.nn.Module.__init__(self)
+                self.in_features = in_features
+                self.out_features = out_features
                 self.compute_dtype = compute_dtype
                 self.storage_dtype = storage_dtype
+                self.minimum_rows = _scaled_mm_minimum_rows(torch, weight.device.type)
+                self.decode_scale_cache_enabled = _decode_scale_cache_enabled()
+                self.decode_scale_margin = _decode_scale_margin()
 
-                weight_float = weight.detach().to(dtype=compute_dtype)
-                weight_scale = _amax_scale(weight_float, torch, storage_dtype)
-                weight_fp8 = torch.clamp(
-                    weight_float / weight_scale.to(dtype=weight_float.dtype),
-                    min=-torch.finfo(storage_dtype).max,
-                    max=torch.finfo(storage_dtype).max,
-                ).to(storage_dtype)
+                if weight.dtype == storage_dtype and weight_scale is not None:
+                    weight_fp8 = weight.detach().contiguous()
+                    resolved_weight_scale = weight_scale.detach().to(
+                        device=weight.device,
+                        dtype=torch.float32,
+                    )
+                else:
+                    weight_float = weight.detach().to(dtype=compute_dtype)
+                    resolved_weight_scale = _amax_scale(weight_float, torch, storage_dtype)
+                    weight_fp8 = torch.clamp(
+                        weight_float / resolved_weight_scale.to(dtype=weight_float.dtype),
+                        min=-torch.finfo(storage_dtype).max,
+                        max=torch.finfo(storage_dtype).max,
+                    ).to(storage_dtype)
 
                 self.weight = torch.nn.Parameter(
                     torch.empty(0, device=weight.device, dtype=compute_dtype),
                     requires_grad=False,
                 )
-                if bias is not None and self.bias is not None:
-                    with torch.no_grad():
-                        self.bias.copy_(bias.detach().to(dtype=compute_dtype))
-                        self.bias.requires_grad_(False)
+                if bias is None:
+                    self.register_parameter("bias", None)
+                else:
+                    self.bias = torch.nn.Parameter(
+                        bias.detach().to(device=weight.device, dtype=compute_dtype),
+                        requires_grad=False,
+                    )
 
                 self.register_buffer("fp8_weight", weight_fp8.contiguous())
-                self.register_buffer("weight_scale", weight_scale.reshape(()).to(dtype=torch.float32))
+                self.register_buffer("weight_scale", resolved_weight_scale.reshape(()).to(dtype=torch.float32))
+                self.register_buffer(
+                    "input_scale",
+                    None
+                    if input_scale is None
+                    else input_scale.detach().reshape(()).to(device=weight.device, dtype=torch.float32),
+                )
+                self.register_buffer(
+                    "decode_input_scale",
+                    torch.ones((), device=weight.device, dtype=torch.float32),
+                    persistent=False,
+                )
+                self.decode_input_scale_calibrated = False
 
             def extra_repr(self) -> str:
                 return (
@@ -94,7 +149,29 @@ class ScaledMMFP8Linear:
                         f"FP8 linear expected last dimension {self.in_features}, got {original_shape[-1:] or 'scalar'}."
                     )
                 input_2d = input_tensor.reshape(-1, self.in_features).to(dtype=self.compute_dtype)
-                input_scale = _amax_scale(input_2d, torch, self.storage_dtype)
+                row_count = int(input_2d.shape[0])
+                input_scale = self.input_scale
+                if input_scale is None:
+                    if (
+                        row_count == 1
+                        and self.decode_scale_cache_enabled
+                        and self.decode_input_scale_calibrated
+                    ):
+                        input_scale = self.decode_input_scale
+                    else:
+                        input_scale = _amax_scale(input_2d, torch, self.storage_dtype)
+                        if row_count > 1 and self.decode_scale_cache_enabled:
+                            calibrated_scale = (input_scale.detach() * self.decode_scale_margin).reshape(())
+                            self.decode_input_scale.copy_(calibrated_scale)
+                            self.decode_input_scale_calibrated = True
+                padded_row_count = (
+                    (row_count + self.minimum_rows - 1) // self.minimum_rows
+                ) * self.minimum_rows
+                if padded_row_count != row_count:
+                    input_2d = torch.nn.functional.pad(
+                        input_2d,
+                        (0, 0, 0, padded_row_count - row_count),
+                    )
                 input_fp8 = torch.clamp(
                     input_2d / input_scale.to(dtype=input_2d.dtype),
                     min=-torch.finfo(self.storage_dtype).max,
@@ -108,6 +185,8 @@ class ScaledMMFP8Linear:
                     bias=self.bias,
                     out_dtype=self.compute_dtype,
                 )
+                if padded_row_count != row_count:
+                    output = output[:row_count]
                 return output.reshape(*original_shape[:-1], self.out_features)
 
         return _ScaledMMFP8Linear
@@ -122,15 +201,25 @@ def _supports_scaled_mm_fp8(torch: object, device: str) -> tuple[bool, str]:
         return False, "FP8 scaled_mm is only enabled for CUDA/HIP devices."
     if not hasattr(torch, "_scaled_mm") or not hasattr(torch, "float8_e4m3fn"):
         return False, "PyTorch build does not expose torch._scaled_mm and torch.float8_e4m3fn."
-    try:
-        a = torch.randn((16, 16), device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-        b = torch.randn((16, 16), device=device, dtype=torch.bfloat16).t().to(torch.float8_e4m3fn)
-        scale = torch.ones((), device=device, dtype=torch.float32)
-        torch._scaled_mm(a, b, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
-        torch.cuda.synchronize()
-    except Exception as exc:
-        return False, str(exc)
-    return True, ""
+    errors: list[str] = []
+    for row_count in (1, 16):
+        try:
+            a = torch.randn((row_count, 16), device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+            b = torch.randn((16, 16), device=device, dtype=torch.bfloat16).t().to(torch.float8_e4m3fn)
+            scale = torch.ones((), device=device, dtype=torch.float32)
+            torch._scaled_mm(a, b, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            _SCALED_MM_MINIMUM_ROWS[(id(torch), device)] = row_count
+            return True, ""
+        except Exception as exc:
+            errors.append(f"M={row_count}: {exc}")
+    return False, "; ".join(errors)
+
+
+def supports_scaled_mm_fp8(torch: object, device: str) -> tuple[bool, str]:
+    """Return whether the current device can execute Napkin's FP8 linear kernel."""
+
+    return _supports_scaled_mm_fp8(torch, device)
 
 
 def replace_transformer_block_linears_with_fp8_scaled_mm(

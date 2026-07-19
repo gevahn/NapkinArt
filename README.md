@@ -23,14 +23,54 @@ models from the repository root:
 ```powershell
 & "$HOME\.napkin-art\env\Scripts\python.exe" .\scripts\download_models.py `
   --llm qwen3-30b-a3b-q4_k_m-gpu `
-  --image-backend flux2-klein-layerwise-fp8
+  --image-backend flux2-klein-base
 ```
 
 This selects [Qwen3 30B-A3B GGUF](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF)
-for story analysis and [FLUX.2 Klein 9B](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B)
-for image generation. This configuration was tested on an AMD Radeon AI PRO
-R9700 with 32 GB of VRAM. A GPU with 32 GB of VRAM is recommended for the
-smoothest operation with the high-quality models.
+for story analysis and the undistilled
+[FLUX.2 Klein Base 9B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B)
+for high-quality image generation and LoRA use. Napkin Art runs Base with CFG and
+a project-configurable denoise count (25 steps by default, up to 50), pre-encodes
+the positive and empty-negative prompts, then frees Qwen
+before loading the BF16 image model. The downloader reuses the tokenizer, Qwen,
+VAE, scheduler, and transformer configuration from the distilled 9B component
+folder, so it only adds the Base transformer checkpoint.
+
+This path is intended for a 24 GB or larger GPU and favors LoRA fidelity over
+latency. Napkin Art uses Diffusers' Flux2 empirical sigma schedule and Euler
+stepper; it does not currently reproduce ComfyUI's `res_multistep` sampler.
+
+This branch also includes an experimental no-swap configuration for GPUs with
+enough headroom to keep both models resident:
+
+```powershell
+& "$HOME\.napkin-art\env\Scripts\python.exe" .\scripts\download_models.py `
+  --skip-llm `
+  --image-backend flux2-klein-base-shared-qwen
+```
+
+It converts the official FLUX.2 Qwen3 8B encoder once into Napkin Art's persisted
+native FP8 format and uses that model as the text
+LLM, keeps that one instance attached to the official FP8 Base image pipeline,
+and eagerly loads the complete
+paired pipeline behind a responsive, stage-labeled loading window with an
+activity spinner and weighted approximate percentage when the app starts. It
+stays resident while switching projects,
+and text tasks use an 8192-token context. Text, image, portrait, animation, and
+project-navigation actions reuse those same resident objects; cache replacement
+is blocked until application shutdown. Model-setting changes are saved for the
+next launch rather than changing GPU memory in the current process. This removes
+the separate 30B model and the normal text/image eviction cycle. Shared-Qwen
+single-token decode uses a reusable HIP/CUDA graph and bucketed static KV cache;
+after parsing, independent scene blurbs, image prompts, and animation prompts run
+as parallel batches of up to eight sequences. The transient batch graph is
+released before image inference while both models remain resident. Set
+`NAPKIN_ART_QWEN_CUDAGRAPH=0` before launch to use Transformers' eager decode
+path for diagnostics. It is an
+evaluation preset rather than the default: Qwen3 8B may be less reliable for
+story analysis and structured JSON, and the resident FP8 Qwen, prequantized FP8 Base transformer,
+VAE, inference activations, and text-generation KV cache require substantially
+more than 24 GB of GPU memory at large resolutions or output lengths.
 
 For a smaller, faster-to-download setup, use
 [Qwen2.5 3B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF)

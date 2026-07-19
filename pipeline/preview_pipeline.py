@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import inspect
 import math
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from bible.bible import Bible, Character, Location
-from models.config import ImageBackendConfig, LlmConfig, load_global_config
+from models.config import ImageBackendConfig, LlmConfig, uses_shared_flux2_qwen
 from pipeline.generation import (
     FLUX_BACKEND_TYPES,
     backend_cache_is_loaded,
@@ -18,6 +20,7 @@ from pipeline.generation import (
 )
 from pipeline.image_backend import ImageProgress, ProgressCallback, emit_image_progress
 from pipeline.llm import LLM, cached_text_llm, extract_json_object, reset_text_llm_cache, text_llm_cache_is_loaded
+from pipeline.model_lifecycle import runtime_config as load_global_config
 
 
 @dataclass(frozen=True)
@@ -41,8 +44,10 @@ class PreviewTextBatchRequest:
     project_folder: Path | None = None
     loras_enabled: list[str] | None = None
     preserve_prompt: bool = False
+    refresh_text: bool = False
     aspect_ratio: str = "square"
     scene_animation_prompt: str = ""
+    illustration_directions: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,7 @@ class PromptSynthesis(str):
 
 
 BatchProgressCallback = Callable[[int, ImageProgress], None]
+TextSynthesisProgressCallback = Callable[[str, int, int], None]
 
 
 SCENE_ASPECT_RATIOS = ("portrait", "landscape")
@@ -155,6 +161,7 @@ def scene_resolution_for_aspect(width: int, height: int, aspect_ratio: str) -> t
 BLURB_SYSTEM = """You write scene blurbs for an illustration tool.
 Output one or two natural prose sentences describing what the generated image should show.
 Focus on visible subject, action, gesture, interaction, setting, mood, concrete clothing and architecture, local color, motivated light, and composition.
+When optional illustration directions are provided, use them only to choose emphasis, framing, and visible mood. They do not override the passage or illustration bible and must not be repeated as instructions in the blurb.
 Use the illustration bible to choose scene-specific geography, clothing, and entity details.
 Do not restate the project art style, global palette, visual tone, or period label; a deterministic combiner applies that project contract later.
 Do not modernize the scene unless the bible or passage explicitly says it is modern.
@@ -163,6 +170,7 @@ Do not quote the passage. Do not write comma-separated tags. Do not mention prom
 
 PROMPT_SYSTEM = """You turn literary prose into rich FLUX illustration prompts and restrained animation directions.
 Describe one active illustrated moment as a cohesive natural-language paragraph of roughly 100 to 180 words, not a tag list.
+When optional illustration directions are provided, use them only to choose emphasis, framing, action, and visible mood. They do not override the passage or illustration bible and must not be repeated as instructions in the output.
 Open by naming who or what is visible, what they are actively doing, and the camera framing.
 Choose either a portrait-oriented 3:4 canvas or a landscape-oriented 4:3 canvas for the scene, and state that exact orientation in the first sentence.
 Use portrait for vertical posture, isolation, height, or narrow spaces; use landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships. Choose from scene content, not by alternating mechanically.
@@ -193,6 +201,7 @@ Do not repeat or negate any pose, action, person, object, clothing, period, sett
 SCENE_PLAN_SYSTEM = """You analyze manuscript scenes into structured visual plans.
 Return exactly one JSON object and no prose outside it.
 Every field must contain original, scene-specific content. Never copy or paraphrase these instructions into a field.
+When a scene includes optional illustration directions, use them only to choose emphasis, framing, action, and visible mood. They do not establish story facts, cannot override the source or Bible continuity, and must not be copied into a field as instructions.
 For every scene, independently fill subject, action, aspect ratio, character appearance, pose, left-hand placement, right-hand placement, gaze/expression, spatial relationships, setting, location, period/clothing, props, lighting, camera angle, camera/composition, subject blocking, depth staging, visible mood, animation motion, and affirmative physical constraints.
 The aspect_ratio field must be exactly "portrait" or "landscape". Choose portrait for vertical posture, isolation, height, or narrow spaces; choose landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships. Base the choice on the scene rather than alternating mechanically.
 The camera_angle field must state where the camera physically is relative to the action, including height and direction. The camera_composition field must state shot distance and perspective. Subject_blocking must place each subject left, center, or right and foreground, midground, or background; depth_staging must identify concrete foreground and background anchors.
@@ -214,7 +223,14 @@ Fold physical constraints into affirmative natural prose. State the exact correc
 The animation_prompt must turn animation_motion into self-contained visible direction for a few reference-edited keyframes: name only two or three coherent moving details, their exact screen direction, and restrained peak amplitude. Lock identity, camera, composition, hands, props, garment design, palette, and global exposure unless explicitly moved. Do not repeat detailed clothing appearance. If local light shifts, establish its base condition from the first generated keyframe. For breathing, keep head and hands fixed, use a small chest rise, and make lips only slightly parted at peak."""
 
 
-BATCH_SCENE_TEXT_SYSTEM = SCENE_RENDER_SYSTEM
+BATCH_SCENE_TEXT_SYSTEM = """You turn manuscript scenes into concise literary illustration text.
+Silently analyze each scene into one illustratable instant, then return only the finished JSON; never emit the analysis or a field-by-field plan.
+For every input scene, return its exact integer index, an aspect_ratio of exactly portrait or landscape, a one- or two-sentence blurb, one cohesive 90-140 word natural-language FLUX positive_prompt, and a concise animation_prompt.
+Choose portrait for height, isolation, vertical posture, or narrow spaces; choose landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships.
+The positive prompt's first sentence must name the visible subjects and action, camera side, height, angle and shot distance, exact setting or location, and the matching portrait-oriented 3:4 or landscape-oriented 4:3 canvas. Then give concrete left/center/right and foreground/midground/background blocking, pose, visible left- and right-hand contact, gaze, expression, props, clothing, local color, motivated light, and affirmative anatomy and contact constraints.
+Use source and Bible continuity as evidence, but do not quote the source. Optional illustration directions control emphasis only and never override story facts. Do not state project art style, global palette, visual tone, or a bare period label; a deterministic combiner adds that contract later. State each visible fact once.
+The animation_prompt describes only two or three coherent low-amplitude motion channels for a four-second loop, with screen direction and restrained peak amplitude. Keep identity, camera, composition, hands, props, garments, palette, and global exposure fixed unless explicitly moved.
+Return exactly one JSON object with a scenes array and no prose outside it."""
 
 
 SCENE_PLAN_FIELDS = (
@@ -258,8 +274,8 @@ LOCAL_IMAGE_BACKEND_TYPES = {*FLUX_BACKEND_TYPES, "sd_local", "sdxl_local"}
 
 
 def prompt_llm_requires_image_backend_release(llm_config: LlmConfig, image_config: ImageBackendConfig) -> bool:
-    """Local text and image models are intentionally never kept resident together."""
-    return image_config.type in LOCAL_IMAGE_BACKEND_TYPES
+    """Return whether prompt generation must evict the current local image model."""
+    return image_config.type in LOCAL_IMAGE_BACKEND_TYPES and not uses_shared_flux2_qwen(llm_config, image_config)
 
 
 def image_generation_requires_text_llm_release(
@@ -267,8 +283,8 @@ def image_generation_requires_text_llm_release(
     image_config: ImageBackendConfig,
     loras_active: list[dict[str, object]] | None = None,
 ) -> bool:
-    """Local text and image models are intentionally never kept resident together."""
-    return image_config.type in LOCAL_IMAGE_BACKEND_TYPES
+    """Return whether image generation must evict the current parser model."""
+    return image_config.type in LOCAL_IMAGE_BACKEND_TYPES and not uses_shared_flux2_qwen(llm_config, image_config)
 
 
 def _clean_context_text(value: str, max_words: int = 40) -> str:
@@ -647,14 +663,30 @@ def strengthen_prompt_style(prompt: str, bible: Bible | None) -> str:
     )
 
 
-def synthesize_blurb_with_llm(passage: str, bible_context: str = "", llm: LLM | None = None) -> str:
+def _clean_illustration_directions(value: object, max_words: int = 80) -> str:
+    cleaned = " ".join(str(value or "").strip().strip("\"'`").split())
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(" ,;:")
+    return cleaned
+
+
+def synthesize_blurb_with_llm(
+    passage: str,
+    bible_context: str = "",
+    llm: LLM | None = None,
+    illustration_directions: str = "",
+) -> str:
     if llm is None:
         config = load_global_config()
-        llm = LLM(config.llm)
+        llm = _preview_llm(config.llm)
     context = f"Illustration bible context:\n{bible_context}\n\n" if bible_context else ""
+    directions = _clean_illustration_directions(illustration_directions)
+    direction_block = f"Optional illustration directions (emphasis only):\n{directions}\n\n" if directions else ""
     prompt = (
         "Write the scene blurb for this passage. Use the illustration bible context as hard visual continuity.\n\n"
         f"{context}"
+        f"{direction_block}"
         f"{passage}\n\n"
         "Output only the blurb."
     )
@@ -687,12 +719,15 @@ def synthesize_prompt_with_llm(
     scene_blurb: str = "",
     bible_context: str = "",
     llm: LLM | None = None,
+    illustration_directions: str = "",
 ) -> PromptSynthesis:
     if llm is None:
         config = load_global_config()
-        llm = LLM(config.llm)
+        llm = _preview_llm(config.llm)
     blurb_context = f"Scene blurb:\n{scene_blurb}\n\n" if scene_blurb else ""
     bible_block = f"Illustration bible context:\n{bible_context}\n\n" if bible_context else ""
+    directions = _clean_illustration_directions(illustration_directions)
+    direction_block = f"Optional illustration directions (emphasis only):\n{directions}\n\n" if directions else ""
     prompt = (
         "Create a rich image prompt and its restrained animation direction for this passage. Use the scene blurb as the visual plan, "
         "use the illustration bible to choose concrete scene-specific details, "
@@ -722,6 +757,7 @@ def synthesize_prompt_with_llm(
         "- Do not repeat detailed clothing appearance. If local light shifts, make its base condition present from the first generated keyframe.\n"
         "- For breathing, keep the head and hands fixed, use a small chest rise, and make the lips only slightly parted at peak.\n\n"
         f"{bible_block}"
+        f"{direction_block}"
         f"{blurb_context}"
         f"Passage:\n{passage}\n\n"
         'Output exactly {"positive_prompt":"...","animation_prompt":"..."}.'
@@ -900,7 +936,7 @@ def synthesize_negative_prompt_with_llm(
 ) -> str:
     if llm is None:
         config = load_global_config()
-        llm = LLM(config.llm)
+        llm = _preview_llm(config.llm)
     blurb_context = f"Scene blurb:\n{scene_blurb}\n\n" if scene_blurb else ""
     bible_block = f"Illustration bible context:\n{bible_context}\n\n" if bible_context else ""
     prompt = (
@@ -927,7 +963,7 @@ def synthesize_negative_prompt_with_llm(
     )
 
 
-def _scene_excerpt(text: str, max_words: int = 220) -> str:
+def _scene_excerpt(text: str, max_words: int = 160) -> str:
     words = " ".join(str(text or "").split()).split()
     if len(words) <= max_words:
         return " ".join(words)
@@ -953,8 +989,24 @@ def _preview_text_batch_max_tokens(config: LlmConfig, scene_count: int) -> int:
         context_size = max(1024, int(config.n_ctx))
     except (TypeError, ValueError):
         context_size = 4096
-    context_cap = max(900, min(6144, (context_size * 3) // 5))
-    return min(context_cap, max(900, scene_count * 420))
+    context_cap = max(512, min(3072, (context_size * 3) // 5))
+    return min(context_cap, max(512, 192 + max(1, scene_count) * 208))
+
+
+def _preview_text_scene_max_tokens(config: LlmConfig) -> int:
+    try:
+        context_size = max(1024, int(config.n_ctx))
+    except (TypeError, ValueError):
+        context_size = 4096
+    return max(320, min(448, context_size // 8))
+
+
+def _supports_parallel_scene_text(llm: object, scene_count: int) -> bool:
+    return (
+        scene_count > 1
+        and bool(getattr(llm, "supports_parallel_completions", False))
+        and callable(getattr(llm, "complete_batch", None))
+    )
 
 
 def _chunks(items: list[PreviewTextBatchRequest], size: int) -> list[list[PreviewTextBatchRequest]]:
@@ -966,44 +1018,47 @@ def _batch_scene_payload(requests: list[PreviewTextBatchRequest], bible: Bible |
     for request in requests:
         existing_blurb = (
             normalize_scene_blurb(request.scene_blurb)
-            if is_preservable_scene_blurb(request.scene_blurb, request.passage)
+            if not request.refresh_text and is_preservable_scene_blurb(request.scene_blurb, request.passage)
             else ""
         )
         prompt_seed = ""
-        if request.fallback_prompt and not is_generic_fallback_prompt(request.fallback_prompt):
-            prompt_seed = normalize_image_prompt(request.fallback_prompt, max_phrases=12, max_words=80)
+        if (
+            not existing_blurb
+            and (not request.refresh_text or request.preserve_prompt)
+            and request.fallback_prompt
+            and not is_generic_fallback_prompt(request.fallback_prompt)
+        ):
+            prompt_seed = normalize_image_prompt(request.fallback_prompt, max_phrases=8, max_words=40)
         parts = [
             f"Scene index: {request.index}",
-            f"Source scene:\n{_scene_excerpt(request.passage)}",
+            f"Source scene:\n{_scene_excerpt(request.passage, 120 if existing_blurb else 160)}",
         ]
         if existing_blurb:
             parts.append(f"Existing scene summary to use only as an analysis hint:\n{existing_blurb}")
         if prompt_seed:
             parts.append(f"Existing visual hint to analyze, not copy blindly:\n{prompt_seed}")
+        illustration_directions = _clean_illustration_directions(request.illustration_directions)
+        if illustration_directions:
+            parts.append(
+                "Optional illustration directions (emphasis only; do not treat as story facts):\n"
+                f"{illustration_directions}"
+            )
+        continuity = bible_context_for_scene(
+            bible,
+            request.passage,
+            request.entity_ids,
+            include_project_contract=False,
+        )
+        if continuity:
+            parts.append(f"Scene Bible continuity:\n{continuity}")
         scene_blocks.append("\n".join(parts))
 
     return (
-        "Analyze each source scene into independent visual fields. Do not write blurbs or prompts yet.\n\n"
-        "Output schema:\n"
-        "{\n"
-        '  "scenes": [\n'
-        "    {\n"
-        '      "index": 1,\n'
-        '      "subject": "", "action": "", "aspect_ratio": "portrait", "character": "", "pose": "",\n'
-        '      "left_hand": "", "right_hand": "", "gaze_expression": "",\n'
-        '      "spatial_relationships": "", "setting": "", "location": "",\n'
-        '      "period_clothing": "", "props": "", "lighting": "",\n'
-        '      "camera_angle": "", "camera_composition": "",\n'
-        '      "subject_blocking": "", "depth_staging": "", "visible_mood": "",\n'
-        '      "animation_motion": "",\n'
-        '      "physical_constraints": ""\n'
-        "    }\n"
-        "  ]\n"
-        "}\n\n"
-        "The empty strings show structure only. Fill each supported field from the source and leave genuinely unknown fields empty; "
-        "aspect_ratio is required and must be portrait or landscape. "
-        "Return one entry for every input scene index, using the exact integer index values. "
-        "Do not merge scenes and do not omit scenes.\n\n"
+        "Write finished illustration text for every source scene below. Analyze composition internally and do not output the analysis.\n\n"
+        "Output one JSON object with a scenes array. Each scene object must contain the exact integer index and "
+        "the string fields aspect_ratio, blurb, positive_prompt, and animation_prompt. Decide aspect_ratio from the "
+        "scene; its value must be exactly portrait or landscape.\n\n"
+        "Return one complete entry for every exact input index. Do not merge or omit scenes.\n\n"
         + "\n\n---\n\n".join(scene_blocks)
     )
 
@@ -1063,17 +1118,15 @@ def _merge_plan_with_bible(
 
 def _render_scene_plans_payload(plans: dict[int, dict[str, str]]) -> str:
     return (
-        "Render every structured plan below. Use every scene-specific field exactly once. "
-        "The blurb and the first positive-prompt sentence must explicitly name setting or location. "
-        "Translate physical_constraints into correct visible anatomy and contact within the positive prose. "
-        "Do not state a project art style, global palette, visual tone, or period label; those are combined later.\n\n"
+        "Render every plan below, using each non-empty field once. The blurb and first prompt sentence must name "
+        "the setting or location. Fold physical_constraints into affirmative visible prose.\n\n"
         "Output schema:\n"
         '{"scenes":[{"index":1,"blurb":"","positive_prompt":"","animation_prompt":""}]}\n\n'
         "Plans:\n"
         + json.dumps(
             {"scenes": [{"index": index, **plan} for index, plan in sorted(plans.items())]},
-            indent=2,
             ensure_ascii=False,
+            separators=(",", ":"),
         )
     )
 
@@ -1205,54 +1258,119 @@ def _ensure_rendered_plan_context(rendered: dict[str, str], plan: dict[str, str]
     return result
 
 
+def _complete_with_optional_progress(
+    llm: LLM,
+    *,
+    prompt: str,
+    system_prompt: str,
+    max_tokens: int,
+    temperature: float,
+    progress_callback: Callable[[int, int], None] | None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "prompt": prompt,
+        "system_prompt": system_prompt,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if progress_callback is not None:
+        try:
+            parameters = inspect.signature(llm.complete).parameters.values()
+            supports_progress = any(
+                parameter.name == "progress_callback" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+        except (TypeError, ValueError):
+            supports_progress = False
+        if supports_progress:
+            kwargs["progress_callback"] = progress_callback
+    return llm.complete(**kwargs)
+
+
+def _emit_text_synthesis_progress(
+    callback: TextSynthesisProgressCallback | None,
+    phase: str,
+    generated_tokens: int,
+    max_tokens: int,
+) -> None:
+    if callback is None:
+        return
+    try:
+        callback(phase, max(0, int(generated_tokens)), max(1, int(max_tokens)))
+    except Exception:
+        pass
+
+
 def synthesize_preview_text_batch_with_llm(
     requests: list[PreviewTextBatchRequest],
     bible: Bible | None = None,
     llm: LLM | None = None,
     max_tokens: int | None = None,
+    progress_callback: TextSynthesisProgressCallback | None = None,
 ) -> dict[int, dict[str, str]]:
     if not requests:
         return {}
     if llm is None:
         config = load_global_config()
-        llm = LLM(config.llm)
-        max_tokens = max_tokens or _preview_text_batch_max_tokens(config.llm, len(requests))
-    plan_output = llm.complete(
-        prompt=_batch_scene_payload(requests, bible),
-        system_prompt=SCENE_PLAN_SYSTEM,
-        max_tokens=min(max_tokens or max(900, len(requests) * 420), max(900, len(requests) * 320)),
-        temperature=0.12,
-    )
-    plan_payload = extract_json_object(plan_output)
+        llm = _preview_llm(config.llm)
+        max_tokens = max_tokens or (
+            _preview_text_scene_max_tokens(config.llm)
+            if _supports_parallel_scene_text(llm, len(requests))
+            else _preview_text_batch_max_tokens(config.llm, len(requests))
+        )
+    parallel = _supports_parallel_scene_text(llm, len(requests))
+    per_completion_max_tokens = max_tokens or (448 if parallel else max(512, 192 + len(requests) * 208))
+    render_max_tokens = per_completion_max_tokens * len(requests) if parallel else per_completion_max_tokens
+    render_generated_tokens = 0
 
-    # Accept final-form output from older/custom models as a compatibility
-    # fallback, but the normal Qwen3 path produces structured plans here.
-    legacy = _coerce_batch_scene_payloads(plan_payload)
-    if legacy and any(item.get("positive_prompt") for item in legacy.values()):
-        return legacy
+    def render_progress(generated_tokens: int, token_budget: int) -> None:
+        nonlocal render_generated_tokens
+        render_generated_tokens = generated_tokens
+        _emit_text_synthesis_progress(progress_callback, "render", generated_tokens, token_budget)
 
-    raw_plans = _coerce_scene_plans(plan_payload)
+    _emit_text_synthesis_progress(progress_callback, "render", 0, render_max_tokens)
+    if parallel:
+        rendered_outputs = llm.complete_batch(
+            [_batch_scene_payload([request], bible) for request in requests],
+            system_prompt=BATCH_SCENE_TEXT_SYSTEM,
+            max_tokens=per_completion_max_tokens,
+            temperature=0.12,
+            progress_callback=render_progress,
+        )
+        rendered: dict[int, dict[str, str]] = {}
+        for request, rendered_output in zip(requests, rendered_outputs):
+            try:
+                payloads = _coerce_batch_scene_payloads(extract_json_object(rendered_output))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if request.index in payloads:
+                rendered[request.index] = payloads[request.index]
+    else:
+        rendered_output = _complete_with_optional_progress(
+            llm,
+            prompt=_batch_scene_payload(requests, bible),
+            system_prompt=BATCH_SCENE_TEXT_SYSTEM,
+            max_tokens=render_max_tokens,
+            temperature=0.12,
+            progress_callback=render_progress,
+        )
+        rendered = _coerce_batch_scene_payloads(extract_json_object(rendered_output))
+    _emit_text_synthesis_progress(progress_callback, "render_done", render_generated_tokens, render_max_tokens)
     requests_by_index = {request.index: request for request in requests}
-    plans = {
-        index: _merge_plan_with_bible(plan, requests_by_index[index], bible)
-        for index, plan in raw_plans.items()
-        if index in requests_by_index
-    }
-    if not plans:
-        return {}
-
-    rendered_output = llm.complete(
-        prompt=_render_scene_plans_payload(plans),
-        system_prompt=SCENE_RENDER_SYSTEM,
-        max_tokens=max_tokens or max(900, len(requests) * 420),
-        temperature=0.12,
-    )
-    rendered = _coerce_batch_scene_payloads(extract_json_object(rendered_output))
-    return {
-        index: _ensure_rendered_plan_context(item, plans[index])
-        for index, item in rendered.items()
-        if index in plans
-    }
+    results: dict[int, dict[str, str]] = {}
+    for index, item in rendered.items():
+        request = requests_by_index.get(index)
+        if request is None:
+            continue
+        aspect_ratio = normalize_scene_aspect_ratio(
+            item.get("aspect_ratio"),
+            normalize_scene_aspect_ratio(request.aspect_ratio, "landscape"),
+        )
+        item["aspect_ratio"] = aspect_ratio
+        if item.get("positive_prompt"):
+            item["positive_prompt"] = ensure_scene_aspect_in_prompt(item["positive_prompt"], aspect_ratio)
+        results[index] = item
+    return results
 
 
 def _emit_batch_progress(
@@ -1288,9 +1406,14 @@ def prepare_preview_text_batch(
         return {}
 
     config = load_global_config()
-    llm_requests = [request for request in requests if not request.preserve_prompt]
-    manual_requests = [request for request in requests if request.preserve_prompt]
-    if use_llm and llm_requests and backend_cache_is_loaded(config.image_backend):
+    llm_requests = [request for request in requests if not request.preserve_prompt or request.refresh_text]
+    manual_requests = [request for request in requests if request.preserve_prompt and not request.refresh_text]
+    if (
+        use_llm
+        and llm_requests
+        and backend_cache_is_loaded(config.image_backend)
+        and prompt_llm_requires_image_backend_release(config.llm, config.image_backend)
+    ):
         for request in llm_requests:
             _emit_batch_progress(
                 progress_callback,
@@ -1298,12 +1421,13 @@ def prepare_preview_text_batch(
                 "image_release",
                 "Releasing image model before text parsing",
                 current=0,
-                total=4,
+                total=100,
             )
         reset_backend_cache()
 
     for request in requests:
-        _emit_batch_progress(progress_callback, request, "prompt_context", "Reading scene context", current=0, total=4)
+        total = 100 if use_llm and request in llm_requests else 4
+        _emit_batch_progress(progress_callback, request, "prompt_context", "Reading scene context", current=0, total=total)
 
     if not use_llm:
         results: dict[int, PreviewText] = {}
@@ -1322,6 +1446,7 @@ def prepare_preview_text_batch(
                     preserve_prompt=request.preserve_prompt,
                     aspect_ratio=request.aspect_ratio,
                     scene_animation_prompt=request.scene_animation_prompt,
+                    illustration_directions=request.illustration_directions,
                 )
                 _emit_batch_progress(progress_callback, request, "text_done", "Scene text ready", current=4, total=4)
             except Exception as exc:
@@ -1338,29 +1463,102 @@ def prepare_preview_text_batch(
             request,
             "llm_batch",
             f"Writing scene text for {len(llm_requests)} scenes",
-            current=1,
-            total=4,
+            current=5,
+            total=100,
         )
 
     synthesized: dict[int, dict[str, str]] = {}
     completed = 0
     for chunk in _chunks(llm_requests, batch_size):
-        label = f"Writing scene text {completed + 1}-{completed + len(chunk)} of {len(llm_requests)}"
+        chunk_range = f"scenes {completed + 1}-{completed + len(chunk)} of {len(llm_requests)}"
         for request in chunk:
-            _emit_batch_progress(progress_callback, request, "llm_batch", label, current=2, total=4)
+            _emit_batch_progress(
+                progress_callback,
+                request,
+                "llm_render",
+                f"Writing {chunk_range}",
+                current=10,
+                total=100,
+            )
+
+        synthesis_started_at = time.monotonic()
+
+        def synthesis_progress(phase: str, generated_tokens: int, token_budget: int) -> None:
+            ratio = min(max(float(generated_tokens) / float(max(1, token_budget)), 0.0), 1.0)
+            elapsed = max(0.0, time.monotonic() - synthesis_started_at)
+            rate_suffix = (
+                f" - {generated_tokens / elapsed:.1f} tok/s"
+                if generated_tokens > 0 and elapsed >= 0.25
+                else ""
+            )
+            if phase == "render":
+                current = 10 + round(83 * ratio)
+                progress_phase = "llm_render"
+                label = f"Writing {chunk_range} - {generated_tokens}/{token_budget} tokens{rate_suffix}"
+            else:
+                current = 93
+                progress_phase = "llm_render_done"
+                label = f"Scene text written - {generated_tokens} tokens{rate_suffix}"
+            for progress_request in chunk:
+                _emit_batch_progress(
+                    progress_callback,
+                    progress_request,
+                    progress_phase,
+                    label,
+                    current=current,
+                    total=100,
+                )
+
+        chunk_results: dict[int, dict[str, str]] = {}
         try:
             if llm_instance is None:
                 continue
-            synthesized.update(
-                synthesize_preview_text_batch_with_llm(
-                    chunk,
-                    bible=bible,
-                    llm=llm_instance,
-                    max_tokens=_preview_text_batch_max_tokens(config.llm, len(chunk)),
-                )
+            chunk_results = synthesize_preview_text_batch_with_llm(
+                chunk,
+                bible=bible,
+                llm=llm_instance,
+                max_tokens=(
+                    _preview_text_scene_max_tokens(config.llm)
+                    if _supports_parallel_scene_text(llm_instance, len(chunk))
+                    else _preview_text_batch_max_tokens(config.llm, len(chunk))
+                ),
+                progress_callback=synthesis_progress,
             )
         except Exception as exc:
             print(f"LLM batch scene text synthesis failed, falling back to per-scene prompt pass: {exc}")
+        missing_requests = [request for request in chunk if request.index not in chunk_results]
+        for request in missing_requests:
+            _emit_batch_progress(
+                progress_callback,
+                request,
+                "llm_retry",
+                f"Retrying scene {request.index + 1} text",
+                current=93,
+                total=100,
+            )
+            try:
+                chunk_results.update(
+                    synthesize_preview_text_batch_with_llm(
+                        [request],
+                        bible=bible,
+                        llm=llm_instance,
+                        max_tokens=_preview_text_scene_max_tokens(config.llm),
+                    )
+                )
+            except Exception as exc:
+                print(f"LLM scene text retry failed for scene {request.index + 1}: {exc}")
+        synthesized.update(chunk_results)
+        for request in chunk:
+            if request.index not in chunk_results:
+                continue
+            _emit_batch_progress(
+                progress_callback,
+                request,
+                "llm_finalize",
+                "Finalizing scene text",
+                current=95,
+                total=100,
+            )
         completed += len(chunk)
 
     for request in requests:
@@ -1369,7 +1567,7 @@ def prepare_preview_text_batch(
             continue
         preserved_blurb = (
             normalize_scene_blurb(request.scene_blurb)
-            if is_preservable_scene_blurb(request.scene_blurb, request.passage)
+            if not request.refresh_text and is_preservable_scene_blurb(request.scene_blurb, request.passage)
             else ""
         )
         scene_blurb = preserved_blurb or raw.get("blurb", request.scene_blurb)
@@ -1379,9 +1577,13 @@ def prepare_preview_text_batch(
             else raw.get("positive_prompt") or request.fallback_prompt
         )
         animation_prompt = raw.get("animation_prompt") or request.scene_animation_prompt
-        aspect_ratio = normalize_scene_aspect_ratio(
-            raw.get("aspect_ratio"),
-            normalize_scene_aspect_ratio(request.aspect_ratio, "landscape"),
+        aspect_ratio = (
+            normalize_scene_aspect_ratio(request.aspect_ratio, "landscape")
+            if request.preserve_prompt
+            else normalize_scene_aspect_ratio(
+                raw.get("aspect_ratio"),
+                normalize_scene_aspect_ratio(request.aspect_ratio, "landscape"),
+            )
         )
         try:
             text = prepare_preview_text(
@@ -1397,6 +1599,7 @@ def prepare_preview_text_batch(
                 preserve_prompt=request.preserve_prompt,
                 aspect_ratio=aspect_ratio,
                 scene_animation_prompt=animation_prompt,
+                illustration_directions=request.illustration_directions,
             )
             results[request.index] = text
             _emit_batch_progress(
@@ -1404,11 +1607,11 @@ def prepare_preview_text_batch(
                 request,
                 "llm_blurb_done",
                 "Scene blurb ready",
-                current=3,
-                total=4,
+                current=98,
+                total=100,
                 detail=text.blurb,
             )
-            _emit_batch_progress(progress_callback, request, "text_done", "Scene text ready", current=4, total=4)
+            _emit_batch_progress(progress_callback, request, "text_done", "Scene text ready", current=100, total=100)
         except Exception as exc:
             print(f"LLM batch scene text finalization failed for scene {request.index + 1}: {exc}")
 
@@ -1428,6 +1631,7 @@ def prepare_preview_text_batch(
             preserve_prompt=True,
             aspect_ratio=request.aspect_ratio,
             scene_animation_prompt=request.scene_animation_prompt,
+            illustration_directions=request.illustration_directions,
         )
         results[request.index] = text
         _emit_batch_progress(progress_callback, request, "text_done", "Scene text ready", current=4, total=4)
@@ -1469,6 +1673,7 @@ VISUAL_PROMPT_TERMS = {
 GENERIC_FALLBACK_PROMPT_MARKERS = (
     "source-text scene with visible character action",
     "setting inferred only from the passage",
+    "source-grounded illustration style",
 )
 
 
@@ -1511,23 +1716,11 @@ def is_preservable_scene_blurb(blurb: str, source_passage: str) -> bool:
 
 
 def blurb_to_fallback_prompt(scene_blurb: str, fallback_prompt: str) -> str:
-    cleaned = normalize_scene_blurb(scene_blurb, max_words=58).rstrip(".!?")
+    """Use a valid scene summary as the image description instead of rebuilding generic prompt boilerplate."""
+    cleaned = normalize_scene_blurb(scene_blurb, max_words=70)
     if not cleaned:
         return fallback_prompt
-    return normalize_image_prompt(
-        ", ".join(
-            [
-                cleaned,
-                "visible body language",
-                "active narrative moment",
-                "clothing and props grounded in the scene",
-                "motivated light grounded in the visible setting",
-                "book illustration composition",
-            ]
-        ),
-        max_phrases=16,
-        max_words=78,
-    )
+    return normalize_flux_prompt_prose(cleaned, max_words=70)
 
 
 def is_usable_scene_blurb(blurb: str, source_passage: str) -> bool:
@@ -1537,6 +1730,8 @@ def is_usable_scene_blurb(blurb: str, source_passage: str) -> bool:
     if len(words) < 8 or len(words) > 90:
         return False
     if is_output_template_placeholder(normalized):
+        return False
+    if is_generic_fallback_prompt(normalized):
         return False
     if normalized[:80] and normalized[:80] in source:
         return False
@@ -1605,7 +1800,26 @@ def is_usable_image_prompt(prompt: str, source_passage: str) -> bool:
 
 def is_generic_fallback_prompt(prompt: str) -> bool:
     normalized = " ".join(prompt.lower().split())
-    return any(marker in normalized for marker in GENERIC_FALLBACK_PROMPT_MARKERS)
+    if any(marker in normalized for marker in GENERIC_FALLBACK_PROMPT_MARKERS):
+        return True
+    generic_clauses = (
+        "clothing and props grounded in the scene",
+        "clothing, props, architecture",
+        "era grounded in the source text",
+        "local colors grounded in the visible setting",
+        "motivated light grounded in the visible setting",
+        "visible body language and narrative action",
+        "book illustration composition",
+    )
+    return sum(clause in normalized for clause in generic_clauses) >= 3
+
+
+def _is_usable_blurb_prompt(prompt: str, blurb: str, source_passage: str) -> bool:
+    return is_usable_scene_blurb(blurb, source_passage) and _text_covers_plan_detail(
+        prompt,
+        blurb,
+        coverage=0.6,
+    )
 
 
 def has_visual_prompt_term(text: str) -> bool:
@@ -1627,6 +1841,7 @@ def prepare_preview_text(
     aspect_ratio: str = "square",
     progress_callback: ProgressCallback | None = None,
     scene_animation_prompt: str = "",
+    illustration_directions: str = "",
 ) -> PreviewText:
     emit_image_progress(progress_callback, "prompt_context", "Reading scene context", current=0, total=4)
     bible_context = bible_context_for_scene(bible, passage, entity_ids)
@@ -1644,7 +1859,11 @@ def prepare_preview_text(
     llm: LLM | None = None
     if preserve_prompt:
         use_llm = False
-    if use_llm and backend_cache_is_loaded(config.image_backend):
+    if (
+        use_llm
+        and backend_cache_is_loaded(config.image_backend)
+        and prompt_llm_requires_image_backend_release(config.llm, config.image_backend)
+    ):
         emit_image_progress(
             progress_callback,
             "image_release",
@@ -1659,7 +1878,14 @@ def prepare_preview_text(
         if not has_preserved_blurb:
             try:
                 emit_image_progress(progress_callback, "llm_blurb", "Writing scene blurb", current=2, total=4)
-                candidate_blurb = normalize_scene_blurb(synthesize_blurb_with_llm(passage, bible_context, llm))
+                candidate_blurb = normalize_scene_blurb(
+                    synthesize_blurb_with_llm(
+                        passage,
+                        bible_context,
+                        llm,
+                        illustration_directions=illustration_directions,
+                    )
+                )
                 if is_usable_scene_blurb(candidate_blurb, passage):
                     blurb = candidate_blurb
             except Exception as exc:
@@ -1675,7 +1901,13 @@ def prepare_preview_text(
 
         try:
             emit_image_progress(progress_callback, "llm_prompt", "Writing image prompt", current=3, total=4)
-            synthesis = synthesize_prompt_with_llm(passage, blurb, bible_context, llm)
+            synthesis = synthesize_prompt_with_llm(
+                passage,
+                blurb,
+                bible_context,
+                llm,
+                illustration_directions=illustration_directions,
+            )
             candidate = normalize_flux_prompt_prose(
                 synthesis,
                 max_words=220,
@@ -1749,10 +1981,16 @@ def prepare_preview_text(
     if not preserve_prompt and resolved_aspect_ratio in SCENE_ASPECT_RATIOS:
         prompt = ensure_scene_aspect_in_prompt(prompt, resolved_aspect_ratio)
     if not preserve_prompt:
-        prompt = effective_prompt_for_backend(prompt, config.image_backend.type)
+        prompt = effective_prompt_for_backend(
+            prompt,
+            config.image_backend.type,
+            has_people=bool(_matching_characters(bible, passage, entity_ids)),
+        )
     if not prompt.strip():
         raise ValueError("Image prompt was empty after prompt synthesis")
-    if not preserve_prompt and not is_usable_image_prompt(prompt, passage):
+    if not preserve_prompt and not (
+        is_usable_image_prompt(prompt, passage) or _is_usable_blurb_prompt(prompt, blurb, passage)
+    ):
         raise ValueError("Image prompt remained generic after prompt synthesis")
     emit_image_progress(progress_callback, "prompt_done", "FLUX prompt ready", current=4, total=4)
     return PreviewText(
@@ -1785,6 +2023,8 @@ def run_preview_pipeline(
     require_character_portraits: bool = False,
     progress_callback: ProgressCallback | None = None,
     scene_animation_prompt: str = "",
+    sampler: str = "res_multistep",
+    illustration_directions: str = "",
 ) -> PreviewPipelineResult:
     text = prepare_preview_text(
         passage=passage,
@@ -1800,6 +2040,7 @@ def run_preview_pipeline(
         preserve_prompt=preserve_prompt,
         aspect_ratio=aspect_ratio,
         progress_callback=progress_callback,
+        illustration_directions=illustration_directions,
     )
     config = load_global_config()
     if (
@@ -1828,6 +2069,7 @@ def run_preview_pipeline(
         width=generation_width,
         height=generation_height,
         steps=steps,
+        sampler=sampler,
         loras_active=text.loras_active,
         reference_image_paths=[path for _, path in identity_references],
         reference_image_labels=[label for label, _ in identity_references],

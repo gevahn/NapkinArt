@@ -7,7 +7,13 @@ from pathlib import Path
 
 from bible.bible import Bible, load_bible
 from bible.chapter_detection import detect_chapter_entries
-from bible.project import DEFAULT_TARGET_VIGNETTES_PER_CHAPTER, ImageGenSettings, get_chapter_path, load_project
+from bible.project import (
+    DEFAULT_TARGET_VIGNETTES_PER_CHAPTER,
+    ImageGenSettings,
+    get_chapter_path,
+    load_project,
+    save_project,
+)
 from bible.screenplay import detect_screenplay_scene_entries, storyboard_passages_for_scene, storyboard_prompt
 from bible.vignette import (
     Vignette,
@@ -63,6 +69,7 @@ class VignetteView:
     prompt_token_count: int | None = None
     prompt_token_limit: int = 512
     prompt_truncated: bool = False
+    last_applied_illustration_directions: str = ""
     animation_prompt: str = ""
 
 
@@ -74,6 +81,7 @@ class ChapterView:
     passages: list[str]
     vignettes: list[VignetteView]
     source: str = ""
+    illustration_directions: str = ""
 
     @property
     def vignette_count(self) -> int:
@@ -98,6 +106,7 @@ class NapkinArtProjectView:
     chapter_num: int = 1
     chapter_folder: str = "ch01"
     chapter_index: int = 0
+    illustration_directions: str = ""
 
     @property
     def chapter_count(self) -> int:
@@ -347,6 +356,7 @@ def _build_vignette_views(
                     image_path=_resolve_project_path(project_folder, vignette.image_path),
                     animation_path=_resolve_project_path(project_folder, vignette.animation_path),
                     animation_prompt=vignette.animation_prompt,
+                    last_applied_illustration_directions=vignette.last_applied_illustration_directions,
                     current_version=vignette.current_version,
                     next_version=vignette.next_version,
                     seed=vignette.seed,
@@ -428,6 +438,31 @@ def save_vignette_prompt(
             save_vignettes(vignettes, chapter_path)
             return True
     return False
+
+
+def save_project_illustration_directions(
+    project_folder: Path,
+    illustration_directions: str,
+) -> bool:
+    project = load_project(project_folder)
+    project.illustration_directions = illustration_directions
+    for entry in project.chapter_map:
+        if isinstance(entry, dict):
+            entry.pop("illustration_directions", None)
+    save_project(project, project_folder)
+    return True
+
+
+def save_chapter_illustration_directions(
+    project_folder: Path,
+    chapter_num: int,
+    illustration_directions: str,
+    chapter_title: str = "",
+    chapter_folder: str = "",
+) -> bool:
+    """Compatibility wrapper for projects that stored this setting per chapter."""
+    del chapter_num, chapter_title, chapter_folder
+    return save_project_illustration_directions(project_folder, illustration_directions)
 
 
 def save_vignette_negative_prompt(
@@ -517,6 +552,7 @@ def load_project_view(
                 passages=passages,
                 vignettes=vignettes,
                 source=str(entry.get("source", "")),
+                illustration_directions=project.illustration_directions,
             )
         )
         if chapter_num is not None and entry_chapter_num == chapter_num:
@@ -540,4 +576,5 @@ def load_project_view(
         chapter_num=active.chapter,
         chapter_folder=active.folder,
         chapter_index=selected_index,
+        illustration_directions=project.illustration_directions,
     )

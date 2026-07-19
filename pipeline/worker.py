@@ -66,13 +66,18 @@ class BackgroundWorker:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
 
-    def stop(self, wait: bool = True, cancel_pending: bool = False) -> None:
+    def stop(
+        self,
+        wait: bool = True,
+        cancel_pending: bool = False,
+        timeout_seconds: float | None = 5.0,
+    ) -> None:
         if cancel_pending:
             self.cancel_pending()
         self._stop_event.set()
         thread = self._thread
         if wait and thread and thread.is_alive():
-            thread.join(timeout=5.0)
+            thread.join(timeout=timeout_seconds)
 
     def submit(self, task: WorkerTask) -> str:
         self._tasks.put(_QueuedTask(int(task.priority), next(self._sequence), task))

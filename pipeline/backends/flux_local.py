@@ -14,7 +14,12 @@ from typing import Any, Callable, TypeVar
 
 from PIL import Image
 
-from models.config import ImageBackendConfig, global_config_path, napkin_art_home
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    ImageBackendConfig,
+    global_config_path,
+    napkin_art_home,
+)
 from pipeline.image_backend import (
     ImageBackend,
     ImageRequest,
@@ -72,12 +77,32 @@ def _write_json(path: Path, data: dict) -> None:
 
 def _safetensors_header(path: Path) -> tuple[dict[str, str], list[str], dict[str, str]]:
     with path.open("rb") as handle:
-        header_size = struct.unpack("<Q", handle.read(8))[0]
+        encoded_size = handle.read(8)
+        if len(encoded_size) != 8:
+            raise ValueError(f"Invalid safetensors header in {path}.")
+        header_size = struct.unpack("<Q", encoded_size)[0]
+        file_size = path.stat().st_size
+        if header_size <= 0 or header_size > file_size - 8 or header_size > 64 * 1024 * 1024:
+            raise ValueError(f"Invalid safetensors header size in {path}: {header_size} bytes.")
         header = json.loads(handle.read(header_size))
     metadata = header.get("__metadata__", {}) or {}
     keys = [key for key in header if key != "__metadata__"]
     dtypes = {key: str(value.get("dtype", "")) for key, value in header.items() if key != "__metadata__"}
     return metadata, keys, dtypes
+
+
+def _is_scaled_fp8_checkpoint(path: Path) -> bool:
+    """Detect BFL's prequantized FP8 format from tensor metadata, not its filename."""
+
+    try:
+        _, keys, dtypes = _safetensors_header(path)
+    except (OSError, ValueError, json.JSONDecodeError, struct.error):
+        # Keep lightweight synthetic loader tests and legacy user-renamed files
+        # predictable when no readable safetensors header is available.
+        return "fp8" in path.stem.lower()
+    return any(dtype.startswith("F8_") for dtype in dtypes.values()) and any(
+        key.endswith(".weight_scale") for key in keys
+    )
 
 
 def _log_flux_event(event: dict) -> None:
@@ -134,6 +159,9 @@ class FluxLocalBackend(ImageBackend):
             "transformer_enable_layerwise_fp8_cuda": "Preparing FP8 layer casting",
             "transformer_enable_true_fp8_scaled_mm": "Preparing experimental FP8 kernels",
             "vae_load": "Loading VAE",
+            "shared_qwen_load": "Loading shared Qwen encoder",
+            "transformer_load_single_file": "Loading FLUX transformer",
+            "transformer_load_prequantized_fp8": "Streaming FP8 FLUX transformer",
             "text_encoder_load_cuda": "Loading Qwen encoder on GPU",
             "text_encoder_load_cpu": "Loading Qwen encoder",
             "text_encoder_to_cuda": "Moving Qwen encoder to GPU",
@@ -252,15 +280,19 @@ class FluxLocalBackend(ImageBackend):
 
         def on_step_end(pipe: object, step_index: int, timestep: object, callback_kwargs: dict[str, object]) -> dict[str, object]:
             current = int(step_index) + 1
-            label = "Finalizing image" if current >= steps else "Denoising image"
-            phase = "finalize" if current >= steps else "denoise"
             self._emit_progress(
-                phase,
-                label,
+                "denoise_submit",
+                "Submitting denoise steps",
                 current=current,
                 total=steps,
-                detail=f"step {current} of {steps}",
+                detail=f"queued step {current} of {steps}; GPU completion is asynchronous",
             )
+            if current >= steps:
+                self._emit_progress(
+                    "denoise",
+                    "GPU processing queued denoise",
+                    detail=f"all {steps} steps submitted; waiting for GPU completion",
+                )
             return callback_kwargs
 
         pipe_kwargs["callback_on_step_end"] = on_step_end
@@ -341,6 +373,7 @@ class FluxLocalBackend(ImageBackend):
 
     def _supports_flux2_prompt_embed_cache(self) -> bool:
         return self.config.type in {
+            "flux2_klein_base_local",
             "flux2_klein_layerwise_fp8_local",
             "flux2_klein_fp8_local",
             "flux2_klein_kv_fp8_local",
@@ -351,12 +384,12 @@ class FluxLocalBackend(ImageBackend):
             "NAPKIN_ART_DROP_PROMPT_ENCODER_AFTER_CACHE"
         )
 
-    def _true_fp8_linear_status(self) -> tuple[bool, str]:
+    def _true_fp8_linear_status(self, *, force: bool = False) -> tuple[bool, str]:
         if _disabled_env("NAPKIN_ART_DISABLE_TRUE_FP8_LINEAR"):
             return False, "disabled by NAPKIN_ART_DISABLE_TRUE_FP8_LINEAR"
         if self._disable_true_fp8_for_lora_request:
             return False, "disabled by NAPKIN_ART_FORCE_BF16_LORA"
-        if _enabled_env("NAPKIN_ART_ENABLE_TRUE_FP8_LINEAR"):
+        if force or _enabled_env("NAPKIN_ART_ENABLE_TRUE_FP8_LINEAR"):
             return True, ""
         if self.config.type in {
             "flux2_klein_layerwise_fp8_local",
@@ -383,8 +416,10 @@ class FluxLocalBackend(ImageBackend):
         torch: object,
         dtype: object,
         stages: list[dict[str, object]],
+        *,
+        force: bool = False,
     ) -> dict[str, object]:
-        enabled, disabled_reason = self._true_fp8_linear_status()
+        enabled, disabled_reason = self._true_fp8_linear_status(force=force)
         if not enabled:
             metadata = {"enabled": False, "reason": disabled_reason}
             self._true_fp8_linear_metadata = metadata
@@ -621,7 +656,7 @@ class FluxLocalBackend(ImageBackend):
             ) from exc
 
         model_path = Path(self.config.model_path or "").expanduser()
-        if self._is_flux2_klein_fp8():
+        if self._is_flux2_klein_fp8() or self._is_flux2_klein_base():
             model_path = self._resolve_flux2_klein_component_path(model_path)
         if self.config.type == "flux2_klein_layerwise_fp8_local":
             self.model_family = "flux2_klein_layerwise_fp8"
@@ -686,6 +721,85 @@ class FluxLocalBackend(ImageBackend):
                 del text_encoder
             self._clear_cuda_cache(torch)
 
+    def _encode_base_prompt_embeds_standalone(
+        self,
+        prompt: str,
+        max_sequence_length: int,
+        text_encoder_out_layers: tuple[int, ...],
+        torch: object,
+    ) -> tuple[object, object]:
+        """Encode positive and empty-negative CFG prompts before loading 9B Base."""
+        try:
+            from diffusers import Flux2KleinPipeline
+            from transformers import Qwen2TokenizerFast, Qwen3ForCausalLM
+        except ImportError as exc:
+            raise RuntimeError(
+                "FLUX.2 Klein Base prompt pre-encoding requires Diffusers and Qwen support. "
+                "Run `python launcher/bootstrap.py --rebuild-env` from this repo, then retry. "
+                f"Import error: {exc}"
+            ) from exc
+
+        component_path = self._resolve_flux2_klein_component_path(
+            Path(self.config.model_path or "").expanduser()
+        )
+        stages: list[dict[str, object]] = []
+        started_at = time.perf_counter()
+        text_encoder = None
+        tokenizer = None
+        try:
+            self.model_family = "flux2_klein_base"
+            self._emit_progress("prompt", "Encoding CFG prompts with Qwen", detail="before loading Base model")
+            text_encoder = self._load_qwen3_text_encoder(
+                Qwen3ForCausalLM,
+                component_path / "text_encoder",
+                stages,
+                "prompt_text_encoder",
+                torch,
+                torch.bfloat16,
+            )
+            tokenizer = self._time_stage(
+                stages,
+                "prompt_tokenizer_load",
+                lambda: Qwen2TokenizerFast.from_pretrained(
+                    str(component_path / "tokenizer"),
+                    local_files_only=True,
+                ),
+            )
+            prompt_token_cache_key = hashlib.sha256(str(prompt or "").encode("utf-8")).hexdigest()
+            self._prompt_token_counts[prompt_token_cache_key] = qwen_flux_prompt_token_count(tokenizer, prompt)
+
+            def encode_prompts() -> object:
+                with torch.inference_mode():
+                    return Flux2KleinPipeline._get_qwen3_prompt_embeds(
+                        text_encoder=text_encoder,
+                        tokenizer=tokenizer,
+                        prompt=[prompt, ""],
+                        device=self.device,
+                        max_sequence_length=max_sequence_length,
+                        hidden_states_layers=text_encoder_out_layers,
+                    ).detach()
+
+            combined = self._time_stage(stages, "prompt_encode", encode_prompts)
+            positive_embeds = combined[0:1].contiguous()
+            negative_embeds = combined[1:2].contiguous()
+            self._save_prompt_embed_cache(prompt, positive_embeds, max_sequence_length, text_encoder_out_layers)
+            self._save_prompt_embed_cache("", negative_embeds, max_sequence_length, text_encoder_out_layers)
+            _log_flux_event(
+                {
+                    "event": "base_cfg_prompt_embeds_preencoded",
+                    "model_family": self.model_family,
+                    "seconds": round(time.perf_counter() - started_at, 3),
+                    "load_stage_seconds": stages,
+                }
+            )
+            return positive_embeds, negative_embeds
+        finally:
+            if tokenizer is not None:
+                del tokenizer
+            if text_encoder is not None:
+                del text_encoder
+            self._clear_cuda_cache(torch)
+
     def _clear_cuda_cache(self, torch: object) -> None:
         gc.collect()
         try:
@@ -722,7 +836,7 @@ class FluxLocalBackend(ImageBackend):
             ) from exc
 
         model_path = Path(self.config.model_path or "").expanduser()
-        if self._is_flux2_klein_fp8():
+        if self._is_flux2_klein_fp8() or self._is_flux2_klein_base():
             model_path = self._resolve_flux2_klein_component_path(model_path)
         stages: list[dict[str, object]] = []
         started_at = time.perf_counter()
@@ -1004,6 +1118,8 @@ class FluxLocalBackend(ImageBackend):
     def _is_flux2_klein(self, model_path: Path | None = None) -> bool:
         if self.config.type in {
             "flux2_klein_local",
+            "flux2_klein_base_local",
+            SHARED_FLUX2_QWEN_IMAGE_BACKEND,
             "flux2_klein_layerwise_fp8_local",
             "flux2_klein_fp8_local",
             "flux2_klein_kv_fp8_local",
@@ -1014,6 +1130,12 @@ class FluxLocalBackend(ImageBackend):
         if model_path is None:
             model_path = Path(self.config.model_path or "").expanduser()
         return self._model_class_name(model_path) in {"Flux2KleinPipeline", "Flux2KleinKVOffloadPipeline"}
+
+    def _is_flux2_klein_base(self) -> bool:
+        return self.config.type in {"flux2_klein_base_local", SHARED_FLUX2_QWEN_IMAGE_BACKEND}
+
+    def _is_flux2_klein_base_shared_qwen(self) -> bool:
+        return self.config.type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
 
     def _is_flux2_klein_qint8(self, model_path: Path | None = None) -> bool:
         if self.config.type == "flux2_klein_qint8_local":
@@ -1042,6 +1164,10 @@ class FluxLocalBackend(ImageBackend):
             if self.config.type == "flux2_klein_fp8_local"
             else "flux2-klein"
             if self.config.type == "flux2_klein_local"
+            else "flux2-klein-base-shared-qwen"
+            if self.config.type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
+            else "flux2-klein-base"
+            if self.config.type == "flux2_klein_base_local"
             else "flux"
         )
         return f"`python scripts/download_models.py --skip-llm --image-backend {image_backend}`"
@@ -1100,6 +1226,22 @@ class FluxLocalBackend(ImageBackend):
         raise FileNotFoundError(
             f"FLUX.2 Klein FP8 checkpoint is missing from {model_path}. Expected {expected_name}. "
             f"Delete the folder and rerun {self._download_hint()}."
+        )
+
+    def _resolve_flux2_klein_base_checkpoint(self, model_path: Path) -> Path:
+        if model_path.is_file():
+            if model_path.suffix.lower() != ".safetensors":
+                raise FileNotFoundError(f"FLUX.2 Klein Base path is not a safetensors checkpoint: {model_path}.")
+            return model_path
+        preferred = model_path / "flux-2-klein-base-9b.safetensors"
+        if preferred.is_file():
+            return preferred
+        candidates = sorted(model_path.glob("flux-2-klein-base-9b*.safetensors"))
+        if candidates:
+            return candidates[0]
+        raise FileNotFoundError(
+            f"FLUX.2 Klein Base checkpoint is missing from {model_path}. "
+            f"Rerun {self._download_hint()}."
         )
 
     def _flux2_klein_fp8_checkpoint_format(self, checkpoint_path: Path) -> str:
@@ -1406,7 +1548,12 @@ class FluxLocalBackend(ImageBackend):
                 f"Run {self._download_hint()} "
                 f"or set image_backend.model_path in {global_config_path()}."
             )
-        if not self._is_flux2_klein_fp8() and not self._is_flux2_klein_4b_int8() and not (model_path / "model_index.json").is_file():
+        if (
+            not self._is_flux2_klein_base()
+            and not self._is_flux2_klein_fp8()
+            and not self._is_flux2_klein_4b_int8()
+            and not (model_path / "model_index.json").is_file()
+        ):
             raise FileNotFoundError(
                 f"Flux model folder is incomplete: {model_path} is missing model_index.json. "
                 f"Delete the folder and rerun {self._download_hint()}."
@@ -1430,6 +1577,9 @@ class FluxLocalBackend(ImageBackend):
 
         self.device = "cuda"
         dtype = torch.bfloat16
+        if self._is_flux2_klein_base():
+            self._load_flux2_klein_base(model_path, dtype, torch)
+            return
         if self._is_flux2_klein_4b_int8():
             self._load_flux2_klein_4b_int8(model_path, dtype, torch)
             return
@@ -1678,6 +1828,161 @@ class FluxLocalBackend(ImageBackend):
             },
         )
 
+    def _load_flux2_klein_base(self, model_path: Path, dtype: object, torch: object) -> None:
+        load_started_at = time.perf_counter()
+        stages: list[dict[str, object]] = []
+        self._true_fp8_linear_metadata = {}
+        try:
+            from diffusers import (
+                AutoencoderKLFlux2,
+                FlowMatchEulerDiscreteScheduler,
+                Flux2KleinPipeline,
+                Flux2Transformer2DModel,
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                "FLUX.2 Klein Base requires Diffusers with Flux2KleinPipeline support. "
+                "Run `python launcher/bootstrap.py --rebuild-env` from this repo, then retry. "
+                f"Import error: {exc}"
+            ) from exc
+
+        shared_qwen = self._is_flux2_klein_base_shared_qwen()
+        self.model_family = "flux2_klein_base_shared_qwen" if shared_qwen else "flux2_klein_base"
+        checkpoint_path = self._resolve_flux2_klein_base_checkpoint(model_path)
+        checkpoint_is_fp8 = _is_scaled_fp8_checkpoint(checkpoint_path)
+        component_path = self._resolve_flux2_klein_component_path(model_path)
+        self._validate_flux2_klein_component_path(component_path)
+        text_encoder = None
+        tokenizer = None
+        shared_runtime = None
+        if shared_qwen:
+            from pipeline.flux2_qwen_runtime import shared_flux2_qwen_runtime
+
+            shared_runtime = self._time_stage(
+                stages,
+                "shared_qwen_load",
+                lambda: shared_flux2_qwen_runtime(component_path),
+            )
+            text_encoder = shared_runtime.model
+            tokenizer = shared_runtime.tokenizer
+        if checkpoint_is_fp8:
+            from pipeline.flux2_fp8_checkpoint import load_prequantized_flux2_fp8_transformer
+
+            transformer, fp8_report = self._time_stage(
+                stages,
+                "transformer_load_prequantized_fp8",
+                lambda: load_prequantized_flux2_fp8_transformer(
+                    Flux2Transformer2DModel,
+                    config_path=component_path / "transformer" / "config.json",
+                    checkpoint_path=checkpoint_path,
+                    device=self.device,
+                    compute_dtype=dtype,
+                    torch=torch,
+                ),
+            )
+            self._true_fp8_linear_metadata = {
+                "enabled": True,
+                "prequantized": True,
+                "replaced_linears": fp8_report.fp8_linears,
+                "regular_tensors": fp8_report.regular_tensors,
+                "dtype_preserving_attention_norms": fp8_report.dtype_preserving_attention_norms,
+                "reason": "",
+            }
+        else:
+            transformer = self._time_stage(
+                stages,
+                "transformer_load_single_file",
+                lambda: Flux2Transformer2DModel.from_single_file(
+                    str(checkpoint_path),
+                    config=str(component_path),
+                    subfolder="transformer",
+                    torch_dtype=dtype,
+                    device=self.device,
+                    local_files_only=True,
+                ),
+            )
+        vae = self._time_stage(
+            stages,
+            "vae_load",
+            lambda: AutoencoderKLFlux2.from_pretrained(
+                str(component_path),
+                subfolder="vae",
+                torch_dtype=dtype,
+                local_files_only=True,
+            ).to(self.device),
+        )
+        scheduler = self._time_stage(
+            stages,
+            "scheduler_load",
+            lambda: self._flux2_base_scheduler(
+                FlowMatchEulerDiscreteScheduler.from_pretrained(
+                    str(component_path),
+                    subfolder="scheduler",
+                    local_files_only=True,
+                )
+            ),
+        )
+        self.pipe = self._time_stage(
+            stages,
+            "pipeline_assemble",
+            lambda: Flux2KleinPipeline(
+                scheduler=scheduler,
+                vae=vae,
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                transformer=transformer,
+                is_distilled=False,
+            ),
+        )
+        precision = "prequantized_fp8" if checkpoint_is_fp8 else "bf16"
+        self.placement = f"cuda_{precision}_flux2_klein_base" + ("_shared_qwen" if shared_qwen else "")
+        if hasattr(self.pipe, "set_progress_bar_config"):
+            self._time_stage(stages, "disable_progress_bar", lambda: self.pipe.set_progress_bar_config(disable=True))
+        self._finish_load_metadata(
+            load_started_at,
+            stages,
+            {
+                "checkpoint_path": str(checkpoint_path),
+                "checkpoint_quantization": precision,
+                "component_path": str(component_path),
+                "is_distilled": False,
+                "prompt_encoder_preloaded": shared_qwen,
+                "shared_qwen_resident": shared_qwen,
+                "text_encoder_quantization": (
+                    shared_runtime.quantization or "bf16" if shared_runtime is not None else None
+                ),
+                "text_encoder_prequantized": (
+                    bool(getattr(shared_runtime, "prequantized", False)) if shared_runtime is not None else None
+                ),
+                "text_encoder_dtype_preserving_norms": (
+                    int(getattr(shared_runtime, "dtype_preserving_norms", 0))
+                    if shared_runtime is not None
+                    else None
+                ),
+                "text_encoder_attention": (
+                    str(getattr(shared_runtime, "attention_implementation", ""))
+                    if shared_runtime is not None
+                    else None
+                ),
+                "text_encoder_last_token_logits": (
+                    bool(getattr(shared_runtime, "limits_inference_logits", False))
+                    if shared_runtime is not None
+                    else None
+                ),
+                "text_encoder_synchronized_decoder_layers": (
+                    int(getattr(shared_runtime, "synchronized_decoder_layers", 0))
+                    if shared_runtime is not None
+                    else None
+                ),
+                "text_encoder_native_fp8_linears": (
+                    int(getattr(shared_runtime, "native_fp8_linears", 0))
+                    if shared_runtime is not None
+                    else None
+                ),
+                "true_fp8_linear": dict(self._true_fp8_linear_metadata),
+            },
+        )
+
     def _load_flux2_klein(self, model_path: Path, dtype: object, torch: object) -> None:
         try:
             from diffusers import Flux2KleinPipeline
@@ -1714,6 +2019,12 @@ class FluxLocalBackend(ImageBackend):
                 "transformer_path": None,
             }
         )
+
+    @staticmethod
+    def _flux2_base_scheduler(scheduler: object) -> object:
+        from pipeline.flux2_res_multistep import enable_flux2_res_multistep
+
+        return enable_flux2_res_multistep(scheduler)
 
     def _load_flux2_klein_layerwise_fp8(self, model_path: Path, dtype: object, torch: object) -> None:
         load_started_at = time.perf_counter()
@@ -2027,6 +2338,11 @@ class FluxLocalBackend(ImageBackend):
         )
 
     def unload(self) -> None:
+        if self._is_flux2_klein_base_shared_qwen():
+            from pipeline.model_lifecycle import shared_pipeline_cache_is_protected
+
+            if shared_pipeline_cache_is_protected():
+                return
         self._clear_lokr_adapters()
         self.pipe = None
         self._loaded_lora_safe_bf16_transformer = False
@@ -2051,6 +2367,7 @@ class FluxLocalBackend(ImageBackend):
         max_sequence_length = 512
         text_encoder_out_layers = (9, 18, 27)
         prompt_embeds = None
+        negative_prompt_embeds = None
         prompt_token_count: int | None = None
         try:
             lora_safe_bf16_requested = self._lora_safe_bf16_transformer_requested(request.loras_active)
@@ -2071,6 +2388,30 @@ class FluxLocalBackend(ImageBackend):
             self._skip_text_encoder_load = False
             self._prompt_embed_cache_hit = False
             self._prompt_embed_cache_path = None
+            is_base = self._is_flux2_klein_base()
+            is_shared_base = self._is_flux2_klein_base_shared_qwen()
+            if is_base and not is_shared_base:
+                prompt_embeds = self._load_prompt_embed_cache(
+                    request.prompt,
+                    max_sequence_length,
+                    text_encoder_out_layers,
+                )
+                negative_prompt_embeds = self._load_prompt_embed_cache(
+                    "",
+                    max_sequence_length,
+                    text_encoder_out_layers,
+                )
+                self._prompt_embed_cache_hit = prompt_embeds is not None and negative_prompt_embeds is not None
+                if not self._prompt_embed_cache_hit:
+                    if self.pipe is not None:
+                        self._emit_progress("load", "Freeing Base model before CFG prompt encoding")
+                        self.unload()
+                    prompt_embeds, negative_prompt_embeds = self._encode_base_prompt_embeds_standalone(
+                        request.prompt,
+                        max_sequence_length,
+                        text_encoder_out_layers,
+                        torch,
+                    )
             is_layerwise_fp8 = self.config.type == "flux2_klein_layerwise_fp8_local"
             resident_lora_safe_prompt_encoder = (
                 lora_safe_bf16_requested and self._resident_lora_safe_prompt_encoder_enabled()
@@ -2144,10 +2485,17 @@ class FluxLocalBackend(ImageBackend):
                 and not resident_lora_safe_prompt_encoder
             )
             self._emit_progress("load", "Reusing image model" if was_loaded else "Loading image model")
-            try:
-                self.load()
-            finally:
+            from pipeline.model_lifecycle import shared_pipeline_is_managed
+
+            if is_shared_base and shared_pipeline_is_managed(image_backend=self.config):
+                if self.pipe is None:
+                    raise RuntimeError("The startup-loaded shared image pipeline is unexpectedly unavailable.")
                 self._skip_text_encoder_load = False
+            else:
+                try:
+                    self.load()
+                finally:
+                    self._skip_text_encoder_load = False
             assert self.pipe is not None
             if self.model_family.startswith("flux2_klein"):
                 prompt_token_count = self._count_qwen_prompt_tokens(request.prompt)
@@ -2211,6 +2559,11 @@ class FluxLocalBackend(ImageBackend):
                 )
             lora_metadata = self._ensure_lora_adapters(request.loras_active)
             reference_images = self._load_reference_images(request)
+            scheduler = getattr(self.pipe, "scheduler", None)
+            if is_base and scheduler is not None:
+                from pipeline.flux2_res_multistep import use_flux2_sampler
+
+                use_flux2_sampler(scheduler, request.sampler)
             _log_flux_event(
                 {
                     "event": "denoise_start",
@@ -2219,6 +2572,7 @@ class FluxLocalBackend(ImageBackend):
                     "width": request.width,
                     "height": request.height,
                     "steps": steps,
+                    "sampler": request.sampler,
                     "loras_active": lora_metadata,
                     "identity_reference_count": len(reference_images),
                 }
@@ -2249,6 +2603,20 @@ class FluxLocalBackend(ImageBackend):
                         "guidance_scale": 0.0 if self.model_family == "flux2_klein_4b_int8" else request.cfg_scale,
                         "generator": generator,
                     }
+                    if is_base and not is_shared_base:
+                        if prompt_embeds is None or negative_prompt_embeds is None:
+                            raise RuntimeError("FLUX.2 Klein Base CFG prompt embeddings were not prepared.")
+                        pipe_kwargs["prompt"] = None
+                        pipe_kwargs["prompt_embeds"] = prompt_embeds.to(
+                            device=self.device,
+                            dtype=torch.bfloat16,
+                        )
+                        pipe_kwargs["negative_prompt_embeds"] = negative_prompt_embeds.to(
+                            device=self.device,
+                            dtype=torch.bfloat16,
+                        )
+                        pipe_kwargs["max_sequence_length"] = max_sequence_length
+                        pipe_kwargs["text_encoder_out_layers"] = text_encoder_out_layers
                     if request.negative_prompt.strip() and self._pipe_supports_kwarg("negative_prompt"):
                         pipe_kwargs["negative_prompt"] = request.negative_prompt
                     if reference_images:
@@ -2265,7 +2633,11 @@ class FluxLocalBackend(ImageBackend):
             except TypeError as exc:
                 if "callback_on_step_end" not in str(exc):
                     raise
-                self._emit_progress("denoise", "Denoising image", detail="pipeline does not expose step callbacks")
+                self._emit_progress(
+                    "denoise",
+                    "GPU processing denoise",
+                    detail="pipeline does not expose submission callbacks",
+                )
                 pipe_kwargs.pop("callback_on_step_end", None)
                 fallback_result = self.pipe(**pipe_kwargs)
                 image = fallback_result if self.model_family == "flux2_klein_qint8" else fallback_result.images[0]
@@ -2339,6 +2711,15 @@ class FluxLocalBackend(ImageBackend):
                 "height": request.height,
                 "requested_steps": request.steps,
                 "actual_steps": steps,
+                "guidance_scale": request.cfg_scale,
+                "is_distilled": False if is_base else (True if self.model_family.startswith("flux2_klein") else None),
+                "shared_qwen_resident": is_shared_base,
+                "sampler": (
+                    getattr(getattr(self.pipe, "scheduler", None), "_napkin_sampler_name", request.sampler)
+                    if is_base
+                    else "flow_match_euler"
+                ),
+                "sigma_schedule": "flux2_empirical" if is_base else "pipeline_default",
                 "elapsed_seconds": round(time.perf_counter() - start, 3),
                 "torch_cuda_allocated_gb": allocated_gb,
                 "gpu_free_gb": free_gb,

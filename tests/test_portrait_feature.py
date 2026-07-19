@@ -9,6 +9,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from bible.bible import Bible, Character, WorldSetting, load_bible
+from bible.project import ImageGenSettings
 from bible.vignette import Vignette, load_vignettes, save_vignettes
 from models.config import GlobalConfig, ImageBackendConfig
 from pipeline.backends.flux_local import FluxLocalBackend
@@ -89,10 +90,38 @@ class PortraitFeatureTests(unittest.TestCase):
         self.assertEqual(len(calls), PORTRAIT_COUNT)
         self.assertTrue(all(call["width"] == PORTRAIT_SIZE for call in calls))
         self.assertTrue(all(call["height"] == PORTRAIT_SIZE for call in calls))
+        self.assertTrue(all(call["steps"] == 25 for call in calls))
+        self.assertTrue(all(call["sampler"] == "res_multistep" for call in calls))
         self.assertIn("winged eyeliner", result.prompt)
         self.assertIn("hand-painted gouache", result.prompt)
         self.assertIn("muted ochre and slate-blue palette", result.prompt)
         self.assertEqual([call["seed"] for call in calls], [17, 9990, 19963, 29936])
+
+    def test_portrait_job_uses_project_generation_quality(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        def fake_generate(**kwargs: object) -> Path:
+            calls.append(kwargs)
+            path = Path(kwargs["output_path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 8), (20, 30, 40)).save(path)
+            return path
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            job = PortraitGenerationJob(
+                project_folder=Path(temp_dir),
+                character_id="elena",
+                display_name="Elena",
+                count=1,
+                steps=18,
+                sampler="flow_match_euler",
+            )
+            with patch("pipeline.portrait.generate_preview_to_file", side_effect=fake_generate):
+                generate_portrait_candidates(job)
+
+        self.assertEqual(calls[0]["steps"], 18)
+        self.assertEqual((calls[0]["width"], calls[0]["height"]), (128, 128))
+        self.assertEqual(calls[0]["sampler"], "flow_match_euler")
 
     def test_automatic_batch_generates_and_promotes_one_portrait_per_character(self) -> None:
         def fake_generate(**kwargs: object) -> Path:
@@ -182,6 +211,10 @@ class PortraitFeatureTests(unittest.TestCase):
                 passages=["Elena waits."],
                 vignettes=[VignetteView(1, "Elena waits.", "Elena waits.", "prompt", "pending", False, False)],
                 vignette_count=1,
+                image_gen=ImageGenSettings(
+                    steps=18,
+                    sampler="flow_match_euler",
+                ),
                 bible=Bible(
                     world_setting=WorldSetting(
                         art_style="hand-painted gouache book illustration",
@@ -203,6 +236,8 @@ class PortraitFeatureTests(unittest.TestCase):
         self.assertIn("hand-painted gouache book illustration", portrait_job.style_context)
         self.assertIn("quiet chiaroscuro", portrait_job.style_context)
         self.assertIn("muted ochre and slate blue", portrait_job.style_context)
+        self.assertEqual(portrait_job.steps, 18)
+        self.assertEqual(portrait_job.sampler, "flow_match_euler")
 
     def test_approved_portrait_persists_and_resolves_only_when_character_appears(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

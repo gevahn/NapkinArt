@@ -156,6 +156,7 @@ class Vignette:
     blurb: str = ""
     layers: VignetteLayers = field(default_factory=VignetteLayers)
     image_prompt: str = ""
+    last_applied_illustration_directions: str = ""
     animation_prompt: str = ""
     negative_prompt: str = ""
     last_generated_prompt: str = ""
@@ -196,6 +197,9 @@ class Vignette:
             blurb=str(data.get("blurb", "")),
             layers=VignetteLayers.from_dict(data.get("layers")),
             image_prompt=image_prompt,
+            last_applied_illustration_directions=str(
+                data.get("last_applied_illustration_directions", "")
+            ),
             animation_prompt=str(data.get("animation_prompt", "")),
             negative_prompt=negative_prompt,
             last_generated_prompt=str(
@@ -237,6 +241,7 @@ class Vignette:
             "blurb": self.blurb,
             "layers": self.layers.to_dict(),
             "image_prompt": self.image_prompt,
+            "last_applied_illustration_directions": self.last_applied_illustration_directions,
             "animation_prompt": self.animation_prompt,
             "negative_prompt": self.negative_prompt,
             "last_generated_prompt": self.last_generated_prompt,

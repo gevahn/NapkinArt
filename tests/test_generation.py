@@ -8,7 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bible.project import GENERIC_NEGATIVE_PROMPT
-from models.config import GlobalConfig, ImageBackendConfig
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    SHARED_FLUX2_QWEN_LLM_BACKEND,
+    GlobalConfig,
+    ImageBackendConfig,
+    LlmConfig,
+)
 from pipeline import generation
 
 
@@ -25,6 +31,9 @@ class _FakeBackend:
 
     def unload(self) -> None:
         self.unloaded = True
+
+    def load(self) -> None:
+        self.pipe = object()
 
     def generate(self, request: object) -> object:
         self.generate_count += 1
@@ -116,8 +125,78 @@ class GenerationTests(unittest.TestCase):
             ):
                 generation.generate_preview_to_file("prompt", 1, output)
 
-        reset_text.assert_called_once()
+                reset_text.assert_called_once()
+
+    def test_generate_preview_keeps_paired_shared_qwen_resident(self) -> None:
+        config = GlobalConfig(
+            llm=LlmConfig(
+                backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+                model_path="shared-components",
+                n_ctx=8192,
+            ),
+            image_backend=ImageBackendConfig(
+                type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                model_path="base-model",
+                transformer_path="shared-components",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "preview.png"
+            with (
+                patch("pipeline.generation.FluxLocalBackend", _FakeBackend),
+                patch("pipeline.generation.load_global_config", return_value=config),
+                patch("pipeline.llm.text_llm_cache_is_loaded", return_value=True),
+                patch("pipeline.llm.reset_text_llm_cache") as reset_text,
+            ):
+                generation.generate_preview_to_file(
+                    "prompt",
+                    1,
+                    output,
+                    steps=8,
+                    sampler="flow_match_euler",
+                )
+
+        reset_text.assert_not_called()
+        request = _FakeBackend.instances[0].requests[0]
+        self.assertEqual(_FakeBackend.instances[0].config.type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
+        self.assertEqual(getattr(request, "steps"), 8)
+        self.assertEqual(getattr(request, "cfg_scale"), 5.0)
+        self.assertEqual(getattr(request, "sampler"), "flow_match_euler")
         self.assertEqual(_FakeBackend.instances[0].generate_count, 1)
+
+    def test_preload_shared_pipeline_warms_image_and_text_consumers(self) -> None:
+        config = GlobalConfig(
+            llm=LlmConfig(
+                backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+                model_path="shared-components",
+                n_ctx=8192,
+            ),
+            image_backend=ImageBackendConfig(
+                type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                model_path="base-model",
+                transformer_path="shared-components",
+            ),
+        )
+        with (
+            patch("pipeline.generation.FluxLocalBackend", _FakeBackend),
+            patch("pipeline.llm.cached_text_llm") as cached_text,
+        ):
+            progress = []
+            self.assertTrue(generation.preload_shared_flux2_qwen_pipeline(config, progress_callback=progress.append))
+
+        self.assertEqual(len(_FakeBackend.instances), 1)
+        self.assertIsNotNone(_FakeBackend.instances[0].pipe)
+        self.assertTrue(generation.backend_cache_is_loaded(config.image_backend))
+        cached_text.assert_called_once_with(config.llm)
+        cached_text.return_value.load.assert_called_once_with()
+        self.assertEqual(progress[0].label, "Loading combined Qwen and FLUX pipeline")
+        self.assertEqual(progress[-1].label, "Combined model ready")
+
+    def test_preload_is_noop_for_non_shared_configuration(self) -> None:
+        config = _config("model-a")
+        with patch("pipeline.generation._make_backend") as make_backend:
+            self.assertFalse(generation.preload_shared_flux2_qwen_pipeline(config))
+        make_backend.assert_not_called()
 
     def test_backend_cache_loaded_can_be_checked_against_active_config(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -360,6 +439,24 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(getattr(request, "steps"), 16)
         self.assertEqual(getattr(request, "cfg_scale"), 1.0)
 
+    def test_generate_preview_uses_base_cfg_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "preview.png"
+            with (
+                patch("pipeline.generation.FluxLocalBackend", _FakeBackend),
+                patch(
+                    "pipeline.generation.load_global_config",
+                    return_value=_config("flux2-klein-base-model", "flux2_klein_base_local"),
+                ),
+            ):
+                generation.generate_preview_to_file("prompt", 1, output, steps=8)
+                self.assertTrue(output.exists())
+
+        request = _FakeBackend.instances[0].requests[0]
+        self.assertEqual(_FakeBackend.instances[0].config.type, "flux2_klein_base_local")
+        self.assertEqual(getattr(request, "steps"), 8)
+        self.assertEqual(getattr(request, "cfg_scale"), 5.0)
+
     def test_generate_preview_uses_flux2_klein_fp8_backend(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "preview.png"
@@ -467,7 +564,7 @@ class GenerationTests(unittest.TestCase):
                 generation.generate_preview_to_file("prompt", 1, output, steps=99)
 
         request = _FakeBackend.instances[0].requests[0]
-        self.assertEqual(getattr(request, "steps"), 32)
+        self.assertEqual(getattr(request, "steps"), 50)
 
     def test_generate_preview_reports_unsupported_backend_with_setup_hint(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

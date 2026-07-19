@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from models.config import ImageBackendConfig
+from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKEND, ImageBackendConfig
 from pipeline.image_backend import ImageRequest
 from pipeline.backends.flux_local import FluxLocalBackend, qwen_flux_prompt_token_count
 
@@ -259,6 +259,47 @@ class _CacheHitFreshBackend(FluxLocalBackend):
         self.load_skip_flags.append(self._skip_text_encoder_load)
         self.pipe = _FakeNoTextPromptEncoderPipe() if self._skip_text_encoder_load else _FakePromptEncoderPipe()
         self.model_family = "flux2_klein_layerwise_fp8"
+
+
+class _BaseCacheHitBackend(FluxLocalBackend):
+    def __init__(self) -> None:
+        super().__init__(ImageBackendConfig(type="flux2_klein_base_local", model_path="flux2-base-model"))
+        self.pipe = _FakeLoraPipe()
+        self.model_family = "flux2_klein_base"
+        self.device = "cpu"
+        self.placement = "cuda_bf16_flux2_klein_base"
+
+    def _load_prompt_embed_cache(
+        self,
+        prompt: str,
+        max_sequence_length: int,
+        text_encoder_out_layers: tuple[int, ...],
+    ) -> object | None:
+        import torch
+
+        fill = 0.0 if not prompt else 1.0
+        return torch.full((1, 2, 3), fill, dtype=torch.bfloat16)
+
+    def load(self) -> None:
+        pass
+
+
+class _SharedBaseBackend(FluxLocalBackend):
+    def __init__(self) -> None:
+        super().__init__(
+            ImageBackendConfig(
+                type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                model_path="flux2-base-model",
+                transformer_path="shared-components",
+            )
+        )
+        self.pipe = _FakeLoraPipe()
+        self.model_family = "flux2_klein_base_shared_qwen"
+        self.device = "cpu"
+        self.placement = "cuda_bf16_flux2_klein_base_shared_qwen"
+
+    def load(self) -> None:
+        pass
 
 
 class _FakeModel:
@@ -948,6 +989,262 @@ class FluxLocalBackendTests(unittest.TestCase):
             FakeComponent.calls,
         )
 
+    def test_flux2_base_loader_assembles_undistilled_pipeline_without_resident_qwen(self) -> None:
+        import sys
+        import types
+
+        import torch
+
+        class FakeComponent:
+            calls: list[dict[str, object]] = []
+
+            @classmethod
+            def from_pretrained(cls, path: str, **kwargs: object) -> "FakeComponent":
+                cls.calls.append({"path": path, **kwargs})
+                return cls()
+
+            def to(self, *args: object, **kwargs: object) -> "FakeComponent":
+                return self
+
+        class FakeTransformer:
+            calls: list[dict[str, object]] = []
+
+            @classmethod
+            def from_single_file(cls, path: str, **kwargs: object) -> "FakeTransformer":
+                cls.calls.append({"path": path, **kwargs})
+                return cls()
+
+        class FakePipeline:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+                self.progress_disabled = False
+
+            def set_progress_bar_config(self, **kwargs: object) -> None:
+                self.progress_disabled = bool(kwargs.get("disable"))
+
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLFlux2 = FakeComponent
+        fake_diffusers.FlowMatchEulerDiscreteScheduler = FakeComponent
+        fake_diffusers.Flux2KleinPipeline = FakePipeline
+        fake_diffusers.Flux2Transformer2DModel = FakeTransformer
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "flux2-klein-base-9b"
+            component_path = root / "flux2-klein-9b"
+            checkpoint_path = model_path / "flux-2-klein-base-9b.safetensors"
+            model_path.mkdir()
+            checkpoint_path.write_bytes(b"base checkpoint")
+            for folder in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+                (component_path / folder).mkdir(parents=True, exist_ok=True)
+            for path in (
+                component_path / "model_index.json",
+                component_path / "scheduler" / "scheduler_config.json",
+                component_path / "text_encoder" / "config.json",
+                component_path / "tokenizer" / "tokenizer.json",
+                component_path / "transformer" / "config.json",
+                component_path / "vae" / "config.json",
+            ):
+                path.write_text("{}", encoding="utf-8")
+            (component_path / "text_encoder" / "model.safetensors").write_bytes(b"text")
+            (component_path / "vae" / "model.safetensors").write_bytes(b"vae")
+            backend = FluxLocalBackend(
+                ImageBackendConfig(
+                    type="flux2_klein_base_local",
+                    model_path=str(model_path),
+                    transformer_path=str(component_path),
+                )
+            )
+            backend.device = "cuda"
+
+            with patch.dict(sys.modules, {"diffusers": fake_diffusers}):
+                backend._load_flux2_klein_base(model_path, torch.bfloat16, torch)
+
+        self.assertEqual(backend.model_family, "flux2_klein_base")
+        self.assertEqual(backend.placement, "cuda_bf16_flux2_klein_base")
+        self.assertIsInstance(backend.pipe, FakePipeline)
+        self.assertFalse(backend.pipe.kwargs["is_distilled"])
+        self.assertIsNone(backend.pipe.kwargs["text_encoder"])
+        self.assertIsNone(backend.pipe.kwargs["tokenizer"])
+        self.assertTrue(backend.pipe.progress_disabled)
+        self.assertEqual(FakeTransformer.calls[0]["path"], str(checkpoint_path))
+        self.assertEqual(FakeTransformer.calls[0]["device"], "cuda")
+
+    def test_flux2_base_shared_loader_attaches_the_global_qwen_runtime(self) -> None:
+        import sys
+        import types
+
+        import torch
+
+        class FakeComponent:
+            @classmethod
+            def from_pretrained(cls, path: str, **kwargs: object) -> "FakeComponent":
+                return cls()
+
+            def to(self, *args: object, **kwargs: object) -> "FakeComponent":
+                return self
+
+        class FakeTransformer:
+            @classmethod
+            def from_single_file(cls, path: str, **kwargs: object) -> "FakeTransformer":
+                return cls()
+
+        class FakePipeline:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def set_progress_bar_config(self, **kwargs: object) -> None:
+                pass
+
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLFlux2 = FakeComponent
+        fake_diffusers.FlowMatchEulerDiscreteScheduler = FakeComponent
+        fake_diffusers.Flux2KleinPipeline = FakePipeline
+        fake_diffusers.Flux2Transformer2DModel = FakeTransformer
+        shared_model = object()
+        shared_tokenizer = object()
+        runtime = type(
+            "Runtime",
+            (),
+            {"model": shared_model, "tokenizer": shared_tokenizer, "quantization": "int8"},
+        )()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "flux2-klein-base-9b"
+            component_path = root / "flux2-klein-9b"
+            model_path.mkdir()
+            (model_path / "flux-2-klein-base-9b.safetensors").write_bytes(b"base checkpoint")
+            for folder in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+                (component_path / folder).mkdir(parents=True, exist_ok=True)
+            for path in (
+                component_path / "model_index.json",
+                component_path / "scheduler" / "scheduler_config.json",
+                component_path / "text_encoder" / "config.json",
+                component_path / "tokenizer" / "tokenizer.json",
+                component_path / "transformer" / "config.json",
+                component_path / "vae" / "config.json",
+            ):
+                path.write_text("{}", encoding="utf-8")
+            (component_path / "text_encoder" / "model.safetensors").write_bytes(b"text")
+            (component_path / "vae" / "model.safetensors").write_bytes(b"vae")
+            backend = FluxLocalBackend(
+                ImageBackendConfig(
+                    type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                    model_path=str(model_path),
+                    transformer_path=str(component_path),
+                )
+            )
+            backend.device = "cuda"
+
+            with (
+                patch.dict(sys.modules, {"diffusers": fake_diffusers}),
+                patch("pipeline.flux2_qwen_runtime.shared_flux2_qwen_runtime", return_value=runtime),
+            ):
+                backend._load_flux2_klein_base(model_path, torch.bfloat16, torch)
+
+        self.assertEqual(backend.model_family, "flux2_klein_base_shared_qwen")
+        self.assertEqual(backend.placement, "cuda_bf16_flux2_klein_base_shared_qwen")
+        self.assertIs(backend.pipe.kwargs["text_encoder"], shared_model)
+        self.assertIs(backend.pipe.kwargs["tokenizer"], shared_tokenizer)
+        self.assertFalse(backend.pipe.kwargs["is_distilled"])
+        self.assertTrue(backend.last_load_metadata["shared_qwen_resident"])
+        self.assertEqual(backend.last_load_metadata["text_encoder_quantization"], "int8")
+
+    def test_flux2_base_fp8_uses_streaming_prequantized_loader(self) -> None:
+        import sys
+        import types
+
+        import torch
+
+        from pipeline.flux2_fp8_checkpoint import Flux2FP8LoadReport
+
+        class FakeComponent:
+            @classmethod
+            def from_pretrained(cls, path: str, **kwargs: object) -> "FakeComponent":
+                return cls()
+
+            def to(self, *args: object, **kwargs: object) -> "FakeComponent":
+                return self
+
+        class FakeTransformer:
+            single_file_calls = 0
+
+            @classmethod
+            def from_single_file(cls, path: str, **kwargs: object) -> "FakeTransformer":
+                cls.single_file_calls += 1
+                raise AssertionError("FP8 Base must bypass Diffusers' scalar-scale converter")
+
+        class FakePipeline:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def set_progress_bar_config(self, **kwargs: object) -> None:
+                pass
+
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLFlux2 = FakeComponent
+        fake_diffusers.FlowMatchEulerDiscreteScheduler = FakeComponent
+        fake_diffusers.Flux2KleinPipeline = FakePipeline
+        fake_diffusers.Flux2Transformer2DModel = FakeTransformer
+        shared_model = object()
+        shared_tokenizer = object()
+        runtime = type(
+            "Runtime",
+            (),
+            {
+                "model": shared_model,
+                "tokenizer": shared_tokenizer,
+                "quantization": "int8",
+                "prequantized": True,
+            },
+        )()
+        streamed_transformer = object()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "flux2-klein-base-9b-fp8"
+            component_path = root / "flux2-klein-9b"
+            model_path.mkdir()
+            (model_path / "flux-2-klein-base-9b-fp8.safetensors").write_bytes(b"synthetic fp8")
+            for folder in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+                (component_path / folder).mkdir(parents=True, exist_ok=True)
+            for path in (
+                component_path / "model_index.json",
+                component_path / "scheduler" / "scheduler_config.json",
+                component_path / "text_encoder" / "config.json",
+                component_path / "tokenizer" / "tokenizer.json",
+                component_path / "transformer" / "config.json",
+                component_path / "vae" / "config.json",
+            ):
+                path.write_text("{}", encoding="utf-8")
+            (component_path / "text_encoder" / "model.safetensors").write_bytes(b"text")
+            (component_path / "vae" / "model.safetensors").write_bytes(b"vae")
+            backend = FluxLocalBackend(
+                ImageBackendConfig(
+                    type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                    model_path=str(model_path),
+                    transformer_path=str(component_path),
+                )
+            )
+            backend.device = "cuda"
+
+            with (
+                patch.dict(sys.modules, {"diffusers": fake_diffusers}),
+                patch("pipeline.flux2_qwen_runtime.shared_flux2_qwen_runtime", return_value=runtime),
+                patch(
+                    "pipeline.flux2_fp8_checkpoint.load_prequantized_flux2_fp8_transformer",
+                    return_value=(streamed_transformer, Flux2FP8LoadReport(fp8_linears=108, regular_tensors=125)),
+                ) as load_fp8,
+            ):
+                backend._load_flux2_klein_base(model_path, torch.bfloat16, torch)
+
+        load_fp8.assert_called_once()
+        self.assertEqual(FakeTransformer.single_file_calls, 0)
+        self.assertIs(backend.pipe.kwargs["transformer"], streamed_transformer)
+        self.assertEqual(backend.placement, "cuda_prequantized_fp8_flux2_klein_base_shared_qwen")
+        self.assertTrue(backend.last_load_metadata["true_fp8_linear"]["prequantized"])
+
     def test_missing_configured_transformer_path_error_is_actionable(self) -> None:
         backend = FluxLocalBackend(
             ImageBackendConfig(
@@ -1156,6 +1453,19 @@ class FluxLocalBackendTests(unittest.TestCase):
         with patch.dict(os.environ, {"NAPKIN_ART_ENABLE_TRUE_FP8_LINEAR": "1"}, clear=False):
             os.environ.pop("NAPKIN_ART_DISABLE_TRUE_FP8_LINEAR", None)
             enabled, reason = backend._true_fp8_linear_status()
+
+        self.assertTrue(enabled)
+        self.assertEqual(reason, "")
+
+    def test_true_fp8_scaled_mm_can_be_forced_for_detected_fp8_base_checkpoint(self) -> None:
+        backend = FluxLocalBackend(
+            ImageBackendConfig(type=SHARED_FLUX2_QWEN_IMAGE_BACKEND, model_path="flux2-base-fp8")
+        )
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NAPKIN_ART_ENABLE_TRUE_FP8_LINEAR", None)
+            os.environ.pop("NAPKIN_ART_DISABLE_TRUE_FP8_LINEAR", None)
+            enabled, reason = backend._true_fp8_linear_status(force=True)
 
         self.assertTrue(enabled)
         self.assertEqual(reason, "")
@@ -1378,7 +1688,47 @@ class FluxLocalBackendTests(unittest.TestCase):
         self.assertNotIn("max_sequence_length", fake_pipe.kwargs)
         self.assertEqual(backend.last_metadata["model_family"], "flux2_klein")
 
-    def test_flux_progress_moves_from_denoise_to_finalizing_on_last_step(self) -> None:
+    def test_flux2_klein_base_uses_cfg_and_requested_step_count(self) -> None:
+        backend = _BaseCacheHitBackend()
+        fake_pipe = backend.pipe
+
+        image = backend.generate(
+            ImageRequest(prompt="prompt", width=832, height=1216, steps=8, cfg_scale=5.0, seed=1)
+        )
+
+        self.assertEqual(image.size, (8, 8))
+        self.assertIsNotNone(fake_pipe.kwargs)
+        self.assertIsNone(fake_pipe.kwargs["prompt"])
+        self.assertEqual(fake_pipe.kwargs["num_inference_steps"], 8)
+        self.assertEqual(fake_pipe.kwargs["guidance_scale"], 5.0)
+        self.assertIn("prompt_embeds", fake_pipe.kwargs)
+        self.assertIn("negative_prompt_embeds", fake_pipe.kwargs)
+        self.assertEqual(backend.last_metadata["actual_steps"], 8)
+        self.assertFalse(backend.last_metadata["is_distilled"])
+        self.assertEqual(backend.last_metadata["sigma_schedule"], "flux2_empirical")
+
+    def test_shared_qwen_base_uses_resident_encoder_without_prompt_embed_swap(self) -> None:
+        backend = _SharedBaseBackend()
+        fake_pipe = backend.pipe
+
+        with (
+            patch("pipeline.model_lifecycle.shared_pipeline_is_managed", return_value=True),
+            patch.object(backend, "load") as load,
+        ):
+            image = backend.generate(
+                ImageRequest(prompt="prompt", width=832, height=1216, steps=8, cfg_scale=5.0, seed=1)
+            )
+
+        self.assertEqual(image.size, (8, 8))
+        load.assert_not_called()
+        self.assertEqual(fake_pipe.kwargs["prompt"], "prompt")
+        self.assertEqual(fake_pipe.kwargs["num_inference_steps"], 8)
+        self.assertEqual(fake_pipe.kwargs["guidance_scale"], 5.0)
+        self.assertNotIn("prompt_embeds", fake_pipe.kwargs)
+        self.assertNotIn("negative_prompt_embeds", fake_pipe.kwargs)
+        self.assertTrue(backend.last_metadata["shared_qwen_resident"])
+
+    def test_flux_progress_distinguishes_submission_from_gpu_execution(self) -> None:
         backend = FluxLocalBackend(ImageBackendConfig(type="flux2_klein_local", model_path="flux2-klein-model"))
         backend.pipe = _CallbackPipe()
         backend.model_family = "flux2_klein"
@@ -1397,12 +1747,15 @@ class FluxLocalBackendTests(unittest.TestCase):
         )
 
         self.assertEqual(image.size, (8, 8))
-        self.assertIn("Denoising image", [event.label for event in events])
-        self.assertIn("Finalizing image", [event.label for event in events])
+        self.assertIn("Submitting denoise steps", [event.label for event in events])
+        self.assertIn("GPU processing queued denoise", [event.label for event in events])
         self.assertIn("Checking image", [event.label for event in events])
         final_step = [event for event in events if event.current == 3 and event.total == 3][0]
-        self.assertEqual(final_step.phase, "finalize")
-        self.assertEqual(final_step.label, "Finalizing image")
+        self.assertEqual(final_step.phase, "denoise_submit")
+        self.assertEqual(final_step.label, "Submitting denoise steps")
+        gpu_execution = [event for event in events if event.label == "GPU processing queued denoise"][0]
+        self.assertIsNone(gpu_execution.fraction)
+        self.assertIn("waiting for GPU completion", gpu_execution.detail)
         self.assertEqual(events[-1].label, "Preview ready")
 
     def test_flux2_klein_qint8_accepts_custom_pipeline_return_shape(self) -> None:
@@ -1451,8 +1804,8 @@ class FluxLocalBackendTests(unittest.TestCase):
 
         self.assertEqual(image.size, (8, 8))
         self.assertIsNotNone(fake_pipe.kwargs)
-        self.assertEqual(fake_pipe.kwargs["num_inference_steps"], 32)
-        self.assertEqual(backend.last_metadata["actual_steps"], 32)
+        self.assertEqual(fake_pipe.kwargs["num_inference_steps"], 50)
+        self.assertEqual(backend.last_metadata["actual_steps"], 50)
 
     def test_flux_backend_loads_lora_adapters_and_reuses_same_stack(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
