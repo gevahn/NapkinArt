@@ -14,7 +14,14 @@ from bible.bible import Bible, Character, Location, WorldSetting, load_bible
 from bible.lora_registry import LoraEntry, compute_sha256, load_registry, save_registry
 from bible.project import ImageGenSettings, get_chapter_path, init_project_folder, load_project, save_project
 from bible.vignette import Vignette, VignetteStatus, list_versions, load_version, load_vignettes, save_vignettes
-from models.config import GlobalConfig, ImageBackendConfig, LlmConfig, load_global_config
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    SHARED_FLUX2_QWEN_LLM_BACKEND,
+    GlobalConfig,
+    ImageBackendConfig,
+    LlmConfig,
+    load_global_config,
+)
 from ui.app_state import (
     DEFAULT_PROJECT,
     NapkinArtProjectView,
@@ -3703,6 +3710,13 @@ class AppStateTests(unittest.TestCase):
                 self.assertEqual(saved.image_backend.model_path, "~/.napkin-art/models/flux2-klein-4b-int8")
                 self.assertEqual(saved.image_backend.transformer_path, "~/.napkin-art/models/flux2-klein-4b-components")
                 self.assertEqual(state.backend_label, "Low quality")
+
+                state.select_image_quality_preset("high")
+                self.assertEqual(state.model_image_quality_key, "high")
+                self.assertEqual(state.model_image_key, "flux2-klein-base-9b-shared-qwen")
+                self.assertEqual(state.model_image_backend, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
+                self.assertEqual(state.model_llm_key, "flux2-qwen3-8b-shared")
+                self.assertEqual(state.model_llm_backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
             finally:
                 if old_home is None:
                     os.environ.pop("NAPKIN_ART_HOME", None)

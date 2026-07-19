@@ -3908,8 +3908,42 @@ class AppState:
             self.model_error = f"Could not load model settings: {exc}"
             self.model_settings_loaded = True
 
+    def _select_shared_qwen_flux_pair(self) -> None:
+        """Keep the resident Qwen and FLUX presets paired in model settings."""
+        from models.config import (
+            IMAGE_MODEL_PRESETS,
+            IMAGE_QUALITY_PRESETS,
+            LLM_MODEL_PRESETS,
+            SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+            SHARED_FLUX2_QWEN_LLM_BACKEND,
+        )
+
+        llm_preset = next(
+            preset for preset in LLM_MODEL_PRESETS if preset.backend == SHARED_FLUX2_QWEN_LLM_BACKEND
+        )
+        image_preset = next(
+            preset for preset in IMAGE_MODEL_PRESETS if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
+        )
+        self.model_llm_key = llm_preset.key
+        self.model_llm_backend = llm_preset.backend
+        self.model_llm_path = llm_preset.model_path
+        self.model_llm_n_ctx = llm_preset.n_ctx
+        self.model_llm_n_gpu_layers = llm_preset.n_gpu_layers
+        self.model_image_key = image_preset.key
+        self.model_image_backend = image_preset.backend_type
+        self.model_image_path = image_preset.model_path
+        self.model_transformer_path = image_preset.transformer_path or ""
+        self.model_image_quality_key = next(
+            (
+                quality.key
+                for quality in IMAGE_QUALITY_PRESETS
+                if quality.model_preset_key == image_preset.key
+            ),
+            "custom",
+        )
+
     def select_llm_model_preset(self, key: str) -> None:
-        from models.config import LLM_MODEL_PRESETS
+        from models.config import LLM_MODEL_PRESETS, SHARED_FLUX2_QWEN_LLM_BACKEND
 
         for preset in LLM_MODEL_PRESETS:
             if preset.key != key:
@@ -3919,12 +3953,14 @@ class AppState:
             self.model_llm_path = preset.model_path
             self.model_llm_n_ctx = preset.n_ctx
             self.model_llm_n_gpu_layers = preset.n_gpu_layers
+            if preset.backend == SHARED_FLUX2_QWEN_LLM_BACKEND:
+                self._select_shared_qwen_flux_pair()
             self.model_status = f"Selected {preset.label}. Apply to use it."
             self.model_error = ""
             return
 
     def select_image_model_preset(self, key: str) -> None:
-        from models.config import IMAGE_MODEL_PRESETS, IMAGE_QUALITY_PRESETS
+        from models.config import IMAGE_MODEL_PRESETS, IMAGE_QUALITY_PRESETS, SHARED_FLUX2_QWEN_IMAGE_BACKEND
 
         for preset in IMAGE_MODEL_PRESETS:
             if preset.key != key:
@@ -3938,12 +3974,14 @@ class AppState:
                 if quality.model_preset_key == preset.key:
                     self.model_image_quality_key = quality.key
                     break
+            if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND:
+                self._select_shared_qwen_flux_pair()
             self.model_status = f"Selected {preset.label}. Apply to use it."
             self.model_error = ""
             return
 
     def select_image_quality_preset(self, key: str) -> None:
-        from models.config import get_image_model_preset, get_image_quality_preset
+        from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKEND, get_image_model_preset, get_image_quality_preset
 
         quality = get_image_quality_preset(key)
         if quality is None:
@@ -3960,6 +3998,8 @@ class AppState:
         self.model_image_backend = preset.backend_type
         self.model_image_path = preset.model_path
         self.model_transformer_path = preset.transformer_path or ""
+        if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND:
+            self._select_shared_qwen_flux_pair()
         self.model_status = f"Selected {quality.label} quality. Apply to use it."
         self.model_error = ""
 

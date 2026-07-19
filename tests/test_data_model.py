@@ -829,8 +829,10 @@ class DataModelTests(unittest.TestCase):
             os.environ["NAPKIN_ART_HOME"] = temp_dir
             try:
                 default_config = load_global_config()
-                self.assertEqual(default_config.llm.backend, "llama_cpp")
-                self.assertEqual(default_config.llm.n_ctx, 32768)
+                self.assertEqual(default_config.llm.backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
+                self.assertEqual(default_config.llm.n_ctx, 8192)
+                self.assertEqual(default_config.image_backend.type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
+                self.assertTrue(uses_shared_flux2_qwen(default_config.llm, default_config.image_backend))
                 self.assertEqual(default_config.ui.text_scale, 1.0)
 
                 config = GlobalConfig(
@@ -876,17 +878,17 @@ class DataModelTests(unittest.TestCase):
         self.assertEqual(find_llm_preset(llm_config), llm_preset)
         self.assertEqual(find_image_model_preset(image_config), image_preset)
 
-    def test_high_quality_uses_undistilled_flux2_base_for_loras(self) -> None:
+    def test_high_quality_uses_resident_undistilled_flux2_base_for_loras(self) -> None:
         high = next(preset for preset in IMAGE_QUALITY_PRESETS if preset.key == "high")
         image_preset = get_image_model_preset(high.model_preset_key)
 
         self.assertIsNotNone(image_preset)
-        self.assertEqual(image_preset.key, "flux2-klein-base-9b")
-        self.assertEqual(image_preset.backend_type, "flux2_klein_base_local")
-        self.assertIn("flux2-klein-base-9b", image_preset.model_path)
+        self.assertEqual(image_preset.key, "flux2-klein-base-9b-shared-qwen")
+        self.assertEqual(image_preset.backend_type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
+        self.assertIn("flux2-klein-base-9b-fp8", image_preset.model_path)
         self.assertIn("flux2-klein-9b", image_preset.transformer_path)
 
-    def test_shared_qwen_experiment_presets_pair_the_same_component_folder(self) -> None:
+    def test_shared_qwen_default_presets_pair_the_same_component_folder(self) -> None:
         llm_preset = next(preset for preset in LLM_MODEL_PRESETS if preset.key == "flux2-qwen3-8b-shared")
         image_preset = next(
             preset for preset in IMAGE_MODEL_PRESETS if preset.key == "flux2-klein-base-9b-shared-qwen"
