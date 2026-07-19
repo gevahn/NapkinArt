@@ -5,7 +5,7 @@ import re
 from types import SimpleNamespace
 from typing import Any
 
-from models.config import load_global_config
+from pipeline.model_lifecycle import runtime_config as load_global_config
 from pipeline.llm import LLM, cached_text_llm, extract_json_object
 
 

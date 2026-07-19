@@ -9,7 +9,7 @@ from typing import Any, Callable
 from PIL import Image, ImageStat
 
 
-DEFAULT_FLUX_MAX_STEPS = 32
+DEFAULT_FLUX_MAX_STEPS = 50
 ProgressCallback = Callable[["ImageProgress"], None]
 
 
@@ -104,6 +104,7 @@ class ImageRequest:
     steps: int = 8
     cfg_scale: float = 1.0
     seed: int = 1
+    sampler: str = "res_multistep"
     loras_active: list[dict[str, Any]] = field(default_factory=list)
     reference_image_paths: list[Path] = field(default_factory=list)
     reference_image_labels: list[str] = field(default_factory=list)

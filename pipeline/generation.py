@@ -9,16 +9,25 @@ import uuid
 from typing import Callable
 
 from bible.project import GENERIC_NEGATIVE_PROMPT
-from models.config import GlobalConfig, ImageBackendConfig, global_config_path, load_global_config
+from models.config import (
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    GlobalConfig,
+    ImageBackendConfig,
+    global_config_path,
+    uses_shared_flux2_qwen,
+)
 from pipeline.backends.flux_local import FluxLocalBackend
 from pipeline.backends.sd_local import StableDiffusionLocalBackend
 from pipeline.generation_lock import image_generation_lock as _file_image_generation_lock
 from pipeline.image_backend import ImageBackend, ImageRequest, ProgressCallback, capped_flux_steps, emit_image_progress
+from pipeline.model_lifecycle import runtime_config as load_global_config
 
 
 FLUX_BACKEND_TYPES = {
     "flux_local",
     "flux2_klein_local",
+    "flux2_klein_base_local",
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     "flux2_klein_layerwise_fp8_local",
     "flux2_klein_fp8_local",
     "flux2_klein_kv_fp8_local",
@@ -52,13 +61,24 @@ def _backend_signature(config: ImageBackendConfig) -> tuple[str, str, str, str, 
     return (config.type, model_path, transformer_path, str(config.endpoint_url or ""), str(config.api_key or ""))
 
 
-def reset_backend_cache() -> None:
+def reset_backend_cache(*, force: bool = False) -> bool:
     global _CACHED_BACKEND, _CACHED_SIGNATURE, _LAST_BACKEND_METADATA
+    if force:
+        from pipeline.model_lifecycle import model_shutdown_is_in_progress
+
+        if not model_shutdown_is_in_progress():
+            raise RuntimeError("Forced image-model release is reserved for application shutdown.")
+    if not force:
+        from pipeline.model_lifecycle import shared_pipeline_cache_is_protected
+
+        if shared_pipeline_cache_is_protected():
+            return False
     if _CACHED_BACKEND is not None:
         _CACHED_BACKEND.unload()
     _CACHED_BACKEND = None
     _CACHED_SIGNATURE = None
     _LAST_BACKEND_METADATA = {}
+    return True
 
 
 def get_last_backend_metadata() -> dict[str, object]:
@@ -75,6 +95,43 @@ def backend_cache_is_loaded(config: ImageBackendConfig | None = None) -> bool:
     return getattr(_CACHED_BACKEND, "pipe", None) is not None
 
 
+def preload_shared_flux2_qwen_pipeline(
+    config: GlobalConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> bool:
+    """Eagerly load both consumers of the paired Qwen/FLUX runtime.
+
+    Other model combinations remain lazy.  The image pipeline is loaded first;
+    constructing the cached text wrapper then reuses the exact Qwen model and
+    tokenizer already attached to that pipeline.
+    """
+    config = config or load_global_config()
+    if not uses_shared_flux2_qwen(config.llm, config.image_backend):
+        return False
+
+    with _PROCESS_LOCK:
+        emit_image_progress(progress_callback, "startup", "Loading combined Qwen and FLUX pipeline")
+        backend = _image_backend(config.image_backend)
+        previous_progress_callback = getattr(backend, "_progress_callback", None)
+        if hasattr(backend, "_progress_callback"):
+            setattr(backend, "_progress_callback", progress_callback)
+        try:
+            backend.load()
+        finally:
+            if hasattr(backend, "_progress_callback"):
+                setattr(backend, "_progress_callback", previous_progress_callback)
+
+        # Keep the text-facing wrapper warm as well as the Diffusers pipeline.
+        # This import is local to avoid a generation <-> LLM module cycle.
+        from pipeline.llm import cached_text_llm
+
+        emit_image_progress(progress_callback, "startup", "Connecting shared text inference")
+        text_llm = cached_text_llm(config.llm)
+        text_llm.load()
+        emit_image_progress(progress_callback, "startup", "Combined model ready", current=1, total=1)
+    return True
+
+
 def _make_backend(config: ImageBackendConfig) -> ImageBackend:
     if config.type in {"sd_local", "sdxl_local"}:
         return StableDiffusionLocalBackend(config)
@@ -83,7 +140,9 @@ def _make_backend(config: ImageBackendConfig) -> ImageBackend:
     raise ValueError(
         f"Unsupported image backend: {config.type}. "
         "Napkin Art's current local preview path supports image_backend.type='sd_local', 'sdxl_local', "
-        "'flux_local', 'flux2_klein_local', 'flux2_klein_layerwise_fp8_local', 'flux2_klein_fp8_local', "
+        "'flux_local', 'flux2_klein_local', 'flux2_klein_base_local', "
+        "'flux2_klein_base_shared_qwen_local', 'flux2_klein_layerwise_fp8_local', "
+        "'flux2_klein_fp8_local', "
         "'flux2_klein_kv_fp8_local', 'flux2_klein_qint8_local', or 'flux2_klein_4b_int8_local'. "
         f"Run `python scripts/download_models.py` or edit {global_config_path()}."
     )
@@ -91,9 +150,16 @@ def _make_backend(config: ImageBackendConfig) -> ImageBackend:
 
 def _image_backend(config: ImageBackendConfig) -> ImageBackend:
     global _CACHED_BACKEND, _CACHED_SIGNATURE
+    from pipeline.model_lifecycle import require_shared_pipeline_ready, shared_pipeline_cache_is_protected
+
+    require_shared_pipeline_ready(image_backend=config)
     signature = _backend_signature(config)
-    if _CACHED_BACKEND is None or _CACHED_SIGNATURE != signature:
-        reset_backend_cache()
+    if _CACHED_BACKEND is None:
+        _CACHED_BACKEND = _make_backend(config)
+        _CACHED_SIGNATURE = signature
+    elif _CACHED_SIGNATURE != signature:
+        if not reset_backend_cache() and shared_pipeline_cache_is_protected():
+            raise RuntimeError("The startup-loaded shared image pipeline cannot be replaced before app shutdown.")
         _CACHED_BACKEND = _make_backend(config)
         _CACHED_SIGNATURE = signature
     return _CACHED_BACKEND
@@ -131,6 +197,8 @@ def _temp_output_path(output_path: Path) -> Path:
 def _default_cfg_scale(backend_type: str, is_flux: bool) -> float:
     if backend_type == "flux2_klein_4b_int8_local":
         return 0.0
+    if backend_type in {"flux2_klein_base_local", SHARED_FLUX2_QWEN_IMAGE_BACKEND}:
+        return 5.0
     if backend_type.startswith("flux2_klein"):
         return 1.0
     if is_flux:
@@ -152,12 +220,12 @@ def combine_negative_prompts(*prompts: str) -> str:
     return ", ".join(phrases)
 
 
-def effective_prompt_for_backend(prompt: str, backend_type: str) -> str:
+def effective_prompt_for_backend(prompt: str, backend_type: str, *, has_people: bool = False) -> str:
     """Add affirmative anatomy constraints where FLUX cannot consume negative-prompt text."""
     cleaned = " ".join(str(prompt or "").split()).strip()
     if "identity reference portrait" in cleaned.lower():
         return cleaned
-    if backend_type not in FLUX_BACKEND_TYPES or not HUMAN_SCENE_MARKERS.search(cleaned):
+    if backend_type not in FLUX_BACKEND_TYPES or not (has_people or HUMAN_SCENE_MARKERS.search(cleaned)):
         return cleaned
     if "correctly connected to its owner" in cleaned.lower() or "correctly connected limbs" in cleaned.lower():
         return cleaned
@@ -195,14 +263,18 @@ def _generate_preview_to_file_inprocess(
     reference_image_labels: list[str] | None = None,
     config: GlobalConfig | None = None,
     progress_callback: ProgressCallback | None = None,
+    sampler: str = "res_multistep",
 ) -> Path:
     global _LAST_BACKEND_METADATA
     config = config or load_global_config()
+    from pipeline.model_lifecycle import require_shared_pipeline_ready
+
+    require_shared_pipeline_ready(config.llm, config.image_backend)
     # Model residency is exclusive. Portraits and other direct image callers
     # may bypass the app task dispatcher, so enforce the transition here too.
     from pipeline.llm import reset_text_llm_cache, text_llm_cache_is_loaded
 
-    if text_llm_cache_is_loaded():
+    if text_llm_cache_is_loaded() and not uses_shared_flux2_qwen(config.llm, config.image_backend):
         emit_image_progress(progress_callback, "llm_release", "Releasing text model before image generation")
         reset_text_llm_cache()
     backend = _image_backend(config.image_backend)
@@ -244,6 +316,7 @@ def _generate_preview_to_file_inprocess(
                     steps=requested_steps,
                     cfg_scale=cfg_scale,
                     seed=seed,
+                    sampler=sampler,
                     loras_active=list(loras_active or []),
                     reference_image_paths=references,
                     reference_image_labels=labels,
@@ -275,6 +348,7 @@ def generate_preview_to_file(
     reference_image_paths: list[Path] | None = None,
     reference_image_labels: list[str] | None = None,
     progress_callback: ProgressCallback | None = None,
+    sampler: str = "res_multistep",
 ) -> Path:
     return _generate_preview_to_file_inprocess(
         prompt=prompt,
@@ -288,4 +362,5 @@ def generate_preview_to_file(
         reference_image_paths=reference_image_paths,
         reference_image_labels=reference_image_labels,
         progress_callback=progress_callback,
+        sampler=sampler,
     )

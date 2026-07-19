@@ -18,6 +18,8 @@ PEFT_WEIGHT_NAMES = ("adapter_model.safetensors", "adapter_model.bin")
 FLUX2_BACKENDS = frozenset(
     {
         "flux2_klein_local",
+        "flux2_klein_base_local",
+        "flux2_klein_base_shared_qwen_local",
         "flux2_klein_layerwise_fp8_local",
         "flux2_klein_fp8_local",
         "flux2_klein_kv_fp8_local",

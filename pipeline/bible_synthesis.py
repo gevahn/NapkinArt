@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
 from bible.bible import Bible, Character, Location, WorldSetting
-from models.config import load_global_config
+from pipeline.model_lifecycle import runtime_config as load_global_config
 from pipeline.llm import cached_text_llm, extract_json_object
 
 
@@ -19,6 +20,13 @@ eye color, and memorable facial features. Hair must include color plus length, t
 should cover face shape and two or more stable traits such as brows, nose, mouth, freckles, scars, facial hair,
 makeup, or piercings. Make prompt_tokens a compact, complete identity lock containing those stable traits.
 Write natural prose blurbs for characters and locations. Do not copy long manuscript sentences."""
+
+
+BIBLE_EVIDENCE_SYSTEM = """You extract continuity evidence from one manuscript excerpt for a later reducer.
+Return only facts grounded in the supplied excerpt. Do not invent missing appearance, relationships, setting,
+art style, palette, or period details. The excerpt can begin or end during an ongoing scene and can overlap an
+adjacent excerpt, so do not guess omitted context. Prefer named recurring characters and meaningful locations.
+Use concise phrases rather than prose summaries."""
 
 
 BIBLE_SCHEMA: dict[str, Any] = {
@@ -61,6 +69,8 @@ BIBLE_SCHEMA: dict[str, Any] = {
 
 MAX_SYNTHESIZED_CHARACTERS = 32
 MAX_SYNTHESIZED_LOCATIONS = 32
+BIBLE_EXCERPT_OVERLAP_WORDS = 180
+BIBLE_MAP_MAX_TOKENS = 1024
 
 
 ENTITY_NAME_BLOCKLIST = {
@@ -121,16 +131,66 @@ def excerpt_text(text: str, max_words: int = 1800) -> str:
 
 
 def representative_excerpts(text: str, max_words: int, max_excerpts: int = 6) -> list[str]:
-    """Sample the whole manuscript so later recurring characters are not omitted from the Bible."""
-    words = text.split()
-    if not words:
+    """Build boundary-aware excerpts with overlap so later entities and cut scenes retain context."""
+    max_words = max(1, int(max_words))
+    overlap_words = min(BIBLE_EXCERPT_OVERLAP_WORDS, max(0, max_words // 3))
+    units = _narrative_units(text, max_words)
+    if not units:
         return []
-    if len(words) <= max_words:
-        return [" ".join(words)]
-    count = min(max_excerpts, max(2, (len(words) + max_words - 1) // max_words))
-    last_start = max(0, len(words) - max_words)
-    starts = [round(index * last_start / max(1, count - 1)) for index in range(count)]
-    return [" ".join(words[start : start + max_words]) for start in starts]
+    if sum(len(unit.split()) for unit in units) <= max_words:
+        return [" ".join(units)]
+
+    chunks: list[str] = []
+    start = 0
+    while start < len(units):
+        end = start
+        word_count = 0
+        while end < len(units):
+            unit_words = len(units[end].split())
+            if end > start and word_count + unit_words > max_words:
+                break
+            word_count += unit_words
+            end += 1
+        chunks.append(" ".join(units[start:end]))
+        if end >= len(units):
+            break
+
+        overlap_start = end
+        overlap_count = 0
+        while overlap_start > start + 1 and overlap_count < overlap_words:
+            overlap_start -= 1
+            overlap_count += len(units[overlap_start].split())
+        start = max(start + 1, overlap_start)
+
+    if len(chunks) <= max_excerpts:
+        return chunks
+    # Very long manuscripts remain representative rather than silently dropping
+    # the ending. The selected windows themselves still respect narrative bounds.
+    selected = {
+        round(index * (len(chunks) - 1) / max(1, max_excerpts - 1))
+        for index in range(max_excerpts)
+    }
+    return [chunks[index] for index in sorted(selected)]
+
+
+def _narrative_units(text: str, max_words: int) -> list[str]:
+    """Split on paragraph/sentence boundaries, using word cuts only for pathological sentences."""
+    units: list[str] = []
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(text or "")) if part.strip()]
+    for paragraph in paragraphs:
+        sentences = [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+", paragraph)
+            if sentence.strip()
+        ]
+        for sentence in sentences or [paragraph]:
+            words = sentence.split()
+            if len(words) <= max_words:
+                units.append(" ".join(words))
+                continue
+            for index in range(0, len(words), max_words):
+                units.append(" ".join(words[index : index + max_words]))
+    return units
 
 
 def _clean_text(value: Any, max_chars: int = 900) -> str:
@@ -311,6 +371,184 @@ def merge_bible_supplement(primary: Bible, supplement: Bible) -> Bible:
     return primary
 
 
+WORLD_EVIDENCE_FIELDS = (
+    "period",
+    "geography",
+    "register",
+    "visual_tone",
+    "art_style",
+    "palette",
+    "facts",
+)
+CHARACTER_EVIDENCE_FIELDS = (
+    "role_relationship_facts",
+    "appearance_facts",
+    "approximate_age",
+    "race_or_ethnicity",
+    "skin_tone",
+    "hair",
+    "eye_color",
+    "facial_features",
+    "clothing",
+    "first_appears",
+    "facts",
+)
+LOCATION_EVIDENCE_FIELDS = ("type", "physical", "facts")
+
+
+def _evidence_values(value: Any, *, max_items: int = 4, max_chars: int = 220) -> list[str]:
+    if isinstance(value, dict):
+        source: list[Any] = [f"{key}: {item}" for key, item in value.items()]
+    elif isinstance(value, (list, tuple, set)):
+        source = list(value)
+    else:
+        source = [value]
+    values: list[str] = []
+    seen: set[str] = set()
+    for item in source:
+        cleaned = _clean_text(item, max_chars)
+        key = cleaned.casefold()
+        if not cleaned or key in seen:
+            continue
+        seen.add(key)
+        values.append(cleaned)
+        if len(values) >= max_items:
+            break
+    return values
+
+
+def _merge_evidence_values(target: dict[str, Any], field_name: str, value: Any) -> None:
+    existing = target.setdefault(field_name, [])
+    seen = {str(item).casefold() for item in existing}
+    for item in _evidence_values(value):
+        if item.casefold() in seen:
+            continue
+        existing.append(item)
+        seen.add(item.casefold())
+        if len(existing) >= 4:
+            break
+
+
+def _merge_evidence_entities(
+    payloads: list[dict[str, Any]],
+    payload_key: str,
+    evidence_fields: tuple[str, ...],
+    limit: int,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    alias_to_index: dict[str, int] = {}
+    for payload in payloads:
+        for item in _iter_entity_payload(payload.get(payload_key)):
+            display_name = _clean_text(item.get("display_name") or item.get("name") or item.get("id"), 120)
+            raw_aliases = _evidence_values(item.get("aliases"), max_items=8, max_chars=120)
+            identity_values = [item.get("id"), display_name, *raw_aliases]
+            aliases = [
+                alias
+                for alias in (_slug(_clean_text(value, 120), "") for value in identity_values)
+                if alias
+            ]
+            if not display_name or not aliases:
+                continue
+            existing_indices = [alias_to_index[alias] for alias in aliases if alias in alias_to_index]
+            if existing_indices:
+                entry_index = existing_indices[0]
+                entry = merged[entry_index]
+            else:
+                if len(merged) >= limit:
+                    continue
+                entry_index = len(merged)
+                entry = {
+                    "id": aliases[0],
+                    "display_name": display_name,
+                    "aliases": [],
+                }
+                merged.append(entry)
+            for value in [display_name, *raw_aliases]:
+                cleaned = _clean_text(value, 120)
+                if cleaned and cleaned.casefold() != entry["display_name"].casefold():
+                    known = {str(alias).casefold() for alias in entry["aliases"]}
+                    if cleaned.casefold() not in known:
+                        entry["aliases"].append(cleaned)
+            for alias in aliases:
+                alias_to_index[alias] = entry_index
+            for field_name in evidence_fields:
+                _merge_evidence_values(entry, field_name, item.get(field_name))
+    return merged
+
+
+def merge_bible_evidence(payloads: list[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministically deduplicate overlapping excerpt facts before final synthesis."""
+    world: dict[str, Any] = {}
+    for payload in payloads:
+        world_payload = payload.get("world") or payload.get("world_setting") or {}
+        if not isinstance(world_payload, dict):
+            world_payload = {"facts": world_payload}
+        for field_name in WORLD_EVIDENCE_FIELDS:
+            _merge_evidence_values(world, field_name, world_payload.get(field_name))
+    return {
+        "world": world,
+        "characters": _merge_evidence_entities(
+            payloads,
+            "characters",
+            CHARACTER_EVIDENCE_FIELDS,
+            MAX_SYNTHESIZED_CHARACTERS,
+        ),
+        "locations": _merge_evidence_entities(
+            payloads,
+            "locations",
+            LOCATION_EVIDENCE_FIELDS,
+            MAX_SYNTHESIZED_LOCATIONS,
+        ),
+    }
+
+
+def _direct_bible_prompt(excerpt: str) -> str:
+    return (
+        "Read this manuscript and return an illustration continuity Bible. "
+        "Ground plot, relationships, period, geography, and any stated appearance in the text. "
+        "For missing character appearance fields, make deliberate, plausible fictional casting choices that do not "
+        "contradict the text or use stereotypes. Never write unspecified for a named character's approximate_age, "
+        "race_or_ethnicity, skin_tone, hair, eye_color, or facial_features. "
+        "Return one JSON object with keys: world_setting, characters, locations. "
+        "world_setting needs prose_card, period, geography, register, visual_tone, art_style, palette, notes. "
+        "art_style should describe the image-making style only when project context implies it; do not default to painterly. "
+        "Every character needs id, display_name, blurb, approximate_age, race_or_ethnicity, skin_tone, hair, "
+        "eye_color, facial_features, prompt_tokens, and first_appears. Hair needs color, length, texture, and style. "
+        "prompt_tokens must repeat the complete stable identity in compact visual language. "
+        "Locations need id, display_name, type, physical, prompt_tokens.\n\n"
+        f"{excerpt}"
+    )
+
+
+def _evidence_prompt(excerpt: str, excerpt_index: int, excerpt_count: int) -> str:
+    return (
+        f"Extract grounded continuity evidence from excerpt {excerpt_index} of {excerpt_count}. "
+        "Other excerpts may overlap this one, and this excerpt may begin or end inside an ongoing scene. "
+        "Do not infer who an unnamed pronoun refers to from missing context. Return JSON shaped as: "
+        '{"world":{"period":[],"geography":[],"register":[],"visual_tone":[],"art_style":[],"palette":[],"facts":[]},'
+        '"characters":[{"id":"","display_name":"","aliases":[],"role_relationship_facts":[],'
+        '"appearance_facts":[],"approximate_age":[],"race_or_ethnicity":[],"skin_tone":[],"hair":[],'
+        '"eye_color":[],"facial_features":[],"clothing":[],"first_appears":[],"facts":[]}],'
+        '"locations":[{"id":"","display_name":"","aliases":[],"type":[],"physical":[],"facts":[]}]}. '
+        "Use empty arrays for facts absent from this excerpt. Do not create visual defaults yet.\n\n"
+        f"{excerpt}"
+    )
+
+
+def _final_bible_prompt(evidence: dict[str, Any]) -> str:
+    schema = json.dumps(BIBLE_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    ledger = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+    return (
+        "Reconcile this deduplicated evidence ledger into one coherent illustration Bible. Repeated facts can come "
+        "from overlapping excerpts. Preserve grounded facts; resolve apparent conflicts conservatively, and never "
+        "invent plot events, relationships, geography, or period claims. After reconciliation, make each missing "
+        "identity-defining visual choice exactly once so recurring characters receive consistent fictional casting. "
+        "Do not write unspecified for a named character's approximate_age, race_or_ethnicity, skin_tone, hair, "
+        "eye_color, or facial_features. Return only one JSON object matching this shape:\n"
+        f"{schema}\n\nEvidence ledger:\n{ledger}"
+    )
+
+
 def synthesize_bible_with_llm(text: str) -> Bible:
     config = load_global_config()
     llm = cached_text_llm(config.llm)
@@ -318,32 +556,65 @@ def synthesize_bible_with_llm(text: str) -> Bible:
     excerpt_words = 700 if context_size <= 2048 else 1200 if context_size <= 4096 else 1800
     max_output_tokens = min(1400, max(512, context_size // 3))
     excerpts = representative_excerpts(text, excerpt_words)
-    bible = Bible()
-    for excerpt_index, excerpt in enumerate(excerpts, start=1):
-        prompt = (
-            f"Read manuscript excerpt {excerpt_index} of {len(excerpts)} and return an illustration continuity Bible. "
-            "Ground plot, relationships, period, geography, and any stated appearance in the text. "
-            "For missing character appearance fields, make deliberate, plausible fictional casting choices that do not "
-            "contradict the text or use stereotypes. Never write unspecified for a named character's approximate_age, "
-            "race_or_ethnicity, skin_tone, hair, eye_color, or facial_features. "
-            "Return one JSON object with keys: world_setting, characters, locations. "
-            "world_setting needs prose_card, period, geography, register, visual_tone, art_style, palette, notes. "
-            "art_style should describe the image-making style only when project context implies it; do not default to painterly. "
-            "Every character needs id, display_name, blurb, approximate_age, race_or_ethnicity, skin_tone, hair, "
-            "eye_color, facial_features, prompt_tokens, and first_appears. Hair needs color, length, texture, and style. "
-            "prompt_tokens must repeat the complete stable identity in compact visual language. "
-            "Locations need id, display_name, type, physical, prompt_tokens.\n\n"
-            f"{excerpt}"
-        )
+    if not excerpts:
+        raise ValueError("Manuscript did not contain text for Bible analysis")
+    if len(excerpts) == 1:
         output = llm.complete(
-            prompt=prompt,
+            prompt=_direct_bible_prompt(excerpts[0]),
             system_prompt=BIBLE_SYSTEM,
             max_tokens=max_output_tokens,
             temperature=0.0,
         )
-        payload = extract_json_object(output)
-        chunk_bible = bible_from_payload(payload)
-        bible = merge_bible_supplement(bible, chunk_bible)
+        bible = bible_from_payload(extract_json_object(output))
+    else:
+        map_prompts = [
+            _evidence_prompt(excerpt, excerpt_index, len(excerpts))
+            for excerpt_index, excerpt in enumerate(excerpts, start=1)
+        ]
+        supports_batch = bool(getattr(llm, "supports_parallel_completions", False)) and callable(
+            getattr(llm, "complete_batch", None)
+        )
+        map_max_tokens = min(BIBLE_MAP_MAX_TOKENS, max(384, context_size // 8))
+        if supports_batch:
+            map_outputs = llm.complete_batch(
+                map_prompts,
+                system_prompt=BIBLE_EVIDENCE_SYSTEM,
+                max_tokens=map_max_tokens,
+                temperature=0.0,
+            )
+        else:
+            map_outputs = [
+                llm.complete(
+                    prompt=prompt,
+                    system_prompt=BIBLE_EVIDENCE_SYSTEM,
+                    max_tokens=map_max_tokens,
+                    temperature=0.0,
+                )
+                for prompt in map_prompts
+            ]
+        if len(map_outputs) != len(map_prompts):
+            raise ValueError("LLM returned the wrong number of Bible evidence maps")
+        evidence_payloads: list[dict[str, Any]] = []
+        for prompt, output in zip(map_prompts, map_outputs):
+            try:
+                payload = extract_json_object(output)
+            except Exception:
+                retry = llm.complete(
+                    prompt=prompt,
+                    system_prompt=BIBLE_EVIDENCE_SYSTEM,
+                    max_tokens=map_max_tokens,
+                    temperature=0.0,
+                )
+                payload = extract_json_object(retry)
+            evidence_payloads.append(payload)
+        evidence = merge_bible_evidence(evidence_payloads)
+        final_output = llm.complete(
+            prompt=_final_bible_prompt(evidence),
+            system_prompt=BIBLE_SYSTEM,
+            max_tokens=max_output_tokens,
+            temperature=0.0,
+        )
+        bible = bible_from_payload(extract_json_object(final_output))
     if not _bible_has_content(bible):
         raise ValueError("LLM returned an empty illustration bible")
     return bible

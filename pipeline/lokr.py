@@ -7,9 +7,6 @@ from types import MethodType
 from typing import Any
 
 
-DEFAULT_LOKR_SCALE_MULTIPLIER = 0.125
-
-
 @dataclass(frozen=True)
 class LokrPatch:
     module_name: str
@@ -48,17 +45,6 @@ def lokr_linear(input_tensor: object, w1: object, w2: object, row_slice: tuple[i
         start, end = row_slice
         y = y[..., start:end]
     return y
-
-
-def lokr_scale_multiplier() -> float:
-    raw = os.environ.get("NAPKIN_ART_LOKR_SCALE_MULTIPLIER", "").strip()
-    if not raw:
-        return DEFAULT_LOKR_SCALE_MULTIPLIER
-    try:
-        value = float(raw)
-    except ValueError:
-        return DEFAULT_LOKR_SCALE_MULTIPLIER
-    return max(0.0, value)
 
 
 def _patch_linear_forward(module: object) -> None:
@@ -204,14 +190,12 @@ def apply_ai_toolkit_flux2_lokr(transformer: object, loras_active: list[dict[str
     metadata: list[dict[str, object]] = []
     missing: list[str] = []
     dtype = torch.bfloat16
-    scale_multiplier = lokr_scale_multiplier()
-
     for item in loras_active:
         path = Path(str(item.get("path", "")).strip()).expanduser()
         adapter_id = str(item.get("id", ""))
         display_name = str(item.get("display_name", adapter_id))
         requested_weight = float(item.get("weight", 1.0))
-        effective_weight = requested_weight * scale_multiplier
+        effective_weight = requested_weight
         applied = 0
         for key_base, w1_cpu, w2_cpu in _iter_lokr_groups(path):
             for module_name, row_slice, w2_row_slice in _target_modules_for_ai_toolkit_key(key_base, int(w2_cpu.shape[0])):

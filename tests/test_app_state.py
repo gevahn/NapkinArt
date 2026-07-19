@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from ui.app_state import (
     passage_prompt,
     preview_spec,
     save_vignette_blurb,
+    save_project_illustration_directions,
     save_vignette_lock,
     save_vignette_negative_prompt,
     save_vignette_prompt,
@@ -48,6 +50,7 @@ from ui.app import (
     ChapterTextPrepResult,
     PreviewGenerationJob,
     PreviewGenerationResult,
+    NapkinArtRuntime,
     TextPrepFollowup,
     _begin_auto_height_child,
     _image_prompt_label,
@@ -65,6 +68,145 @@ STORYBOARD_PROJECT = ROOT / "samples" / "night_of_living_dead_storyboard"
 
 
 class AppStateTests(unittest.TestCase):
+    def test_ui_text_scale_is_clamped_and_persisted_globally(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            old_home = os.environ.get("NAPKIN_ART_HOME")
+            os.environ["NAPKIN_ART_HOME"] = str(Path(temp_dir) / "home")
+            try:
+                project = NapkinArtProjectView(
+                    folder=Path(temp_dir),
+                    name="Appearance Settings",
+                    mode="illustrate",
+                    chapter_title="Chapter 1",
+                    input_text="One.",
+                    passages=["One."],
+                    vignettes=[VignetteView(1, "One.", "One.", "one prompt", "preview", False, False)],
+                    vignette_count=1,
+                )
+                state = AppState(project=project, auto_queue_missing=False)
+
+                self.assertTrue(state.set_ui_text_scale(1.25))
+                self.assertEqual(state.ui_text_scale, 1.25)
+                self.assertEqual(load_global_config().ui.text_scale, 1.25)
+
+                self.assertTrue(state.set_ui_text_scale(4.0))
+                self.assertEqual(state.ui_text_scale, 1.4)
+                self.assertEqual(load_global_config().ui.text_scale, 1.4)
+            finally:
+                if old_home is None:
+                    os.environ.pop("NAPKIN_ART_HOME", None)
+                else:
+                    os.environ["NAPKIN_ART_HOME"] = old_home
+
+    def test_runtime_model_preload_runs_after_window_on_background_thread(self) -> None:
+        runtime = NapkinArtRuntime()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def preload(progress_callback=None) -> bool:
+            entered.set()
+            if progress_callback is not None:
+                progress_callback(ImageProgress("load", "Loading transformer", detail="transformer_load"))
+            release.wait(timeout=2.0)
+            return True
+
+        with patch.object(runtime, "preload_configured_models", side_effect=preload):
+            runtime.start_model_preload()
+            self.assertTrue(entered.wait(timeout=1.0))
+            started, complete, progress = runtime.model_startup_snapshot()
+            self.assertTrue(started)
+            self.assertFalse(complete)
+            self.assertEqual(progress.label, "Loading transformer")
+            release.set()
+            runtime.startup_model_thread.join(timeout=1.0)
+
+        self.assertTrue(runtime.model_startup_snapshot()[1])
+
+    def test_runtime_opens_initial_project_only_after_model_startup_finishes(self) -> None:
+        project_folder = Path("pending-project")
+        runtime = NapkinArtRuntime(startup_project_folder=project_folder)
+        runtime.startup_models_started = True
+        runtime.startup_models_complete = True
+
+        with patch.object(runtime, "choose_folder") as choose:
+            runtime.finish_model_startup()
+            runtime.finish_model_startup()
+
+        choose.assert_called_once_with(project_folder)
+
+    def test_startup_percentage_is_weighted_by_model_stage(self) -> None:
+        runtime = NapkinArtRuntime(startup_models_started=True)
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Loading shared Qwen encoder",
+            detail="shared_qwen_load",
+        )
+        runtime.startup_progress_updated_at = 100.0
+        qwen_fraction = runtime.model_startup_fraction(now=109.0)
+
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Loading FLUX transformer",
+            detail="transformer_load_single_file",
+        )
+        runtime.startup_progress_updated_at = 110.0
+        transformer_fraction = runtime.model_startup_fraction(now=120.0)
+
+        self.assertGreater(qwen_fraction, 0.06)
+        self.assertLess(qwen_fraction, 0.24)
+        self.assertGreaterEqual(transformer_fraction, 0.24)
+        self.assertLess(transformer_fraction, 0.82)
+        self.assertGreater(transformer_fraction, qwen_fraction)
+
+        runtime.startup_models_complete = True
+        self.assertEqual(runtime.model_startup_fraction(now=121.0), 1.0)
+
+    def test_runtime_eagerly_preloads_configured_shared_pipeline(self) -> None:
+        runtime = NapkinArtRuntime()
+        with patch(
+            "pipeline.model_lifecycle.start_configured_models",
+            return_value=True,
+        ) as preload:
+            self.assertTrue(runtime.preload_configured_models())
+
+        preload.assert_called_once_with()
+        self.assertIn("loaded and resident", runtime.startup_model_status)
+        self.assertEqual(runtime.startup_model_error, "")
+
+    def test_runtime_reports_shared_pipeline_preload_failure(self) -> None:
+        runtime = NapkinArtRuntime()
+        with patch(
+            "pipeline.model_lifecycle.start_configured_models",
+            side_effect=RuntimeError("out of memory"),
+        ):
+            self.assertFalse(runtime.preload_configured_models())
+
+        self.assertIn("out of memory", runtime.startup_model_error)
+        self.assertEqual(runtime.launcher.error, runtime.startup_model_error)
+
+    def test_project_shutdown_can_preserve_resident_models(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Resident Models",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="One.",
+            passages=["One."],
+            vignettes=[VignetteView(1, "One.", "One.", "one prompt", "preview", False, False)],
+            vignette_count=1,
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        with (
+            patch("pipeline.generation.reset_backend_cache") as reset_backend,
+            patch("pipeline.llm.reset_text_llm_cache") as reset_text,
+            patch("pipeline.flux2_qwen_runtime.reset_shared_flux2_qwen_runtime") as reset_shared,
+        ):
+            state.close_project()
+
+        reset_backend.assert_not_called()
+        reset_text.assert_not_called()
+        reset_shared.assert_not_called()
+
     def test_auto_height_child_disables_nested_scrolling(self) -> None:
         with patch("ui.app.imgui.begin_child", return_value=True) as begin_child:
             self.assertTrue(_begin_auto_height_child("GenerationOptions", 320.0))
@@ -510,6 +652,85 @@ class AppStateTests(unittest.TestCase):
             view = load_project_view(folder)
 
         self.assertEqual(view.vignettes[0].blurb, "Revised blurb.")
+
+    def test_save_project_illustration_directions_updates_project_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project = init_project_folder(folder, mode="illustrate")
+            project.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project, folder)
+            chapter_path = get_chapter_path(folder, 1)
+            save_vignettes(
+                [Vignette(id="v001", chapter=1, index=1, source_text="Scene text.")],
+                chapter_path,
+            )
+
+            self.assertTrue(save_project_illustration_directions(folder, "Focus on mood and setting."))
+            view = load_project_view(folder)
+            saved_project = load_project(folder)
+
+        self.assertEqual(view.illustration_directions, "Focus on mood and setting.")
+        self.assertEqual(view.chapters[0].illustration_directions, "Focus on mood and setting.")
+        self.assertEqual(saved_project.illustration_directions, "Focus on mood and setting.")
+        self.assertNotIn("illustration_directions", saved_project.chapter_map[0])
+
+    def test_project_illustration_directions_mark_generated_scenes_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project = init_project_folder(folder, mode="illustrate")
+            project.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project, folder)
+            (folder / "input.txt").write_text("Chapter 1\n\nOne.\n\nTwo.", encoding="utf-8")
+            chapter_path = get_chapter_path(folder, 1)
+            save_vignettes(
+                [
+                    Vignette(id="v001", chapter=1, index=1, source_text="One.", image_prompt="one prompt"),
+                    Vignette(id="v002", chapter=1, index=2, source_text="Two.", image_prompt="two prompt"),
+                ],
+                chapter_path,
+            )
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+
+            state.set_project_illustration_directions("Focus on the escalating action.")
+            saved_project = load_project(folder)
+            saved_vignettes = load_vignettes(chapter_path)
+
+        self.assertEqual(state.project.illustration_directions, "Focus on the escalating action.")
+        self.assertTrue(all(vignette.dirty for vignette in state.project.vignettes))
+        self.assertTrue(all(vignette.dirty for vignette in saved_vignettes))
+        self.assertEqual(saved_project.illustration_directions, "Focus on the escalating action.")
+        self.assertNotIn("illustration_directions", saved_project.chapter_map[0])
+
+    def test_changed_project_illustration_directions_require_text_prep_for_generated_prompts(self) -> None:
+        vignette = VignetteView(
+            1,
+            "A woman crosses a narrow candlelit room.",
+            "A woman crosses a narrow candlelit room.",
+            "A woman crosses the room in a painterly illustration composition.",
+            "preview",
+            False,
+            False,
+            animation_prompt="The candle flame leans slightly screen-right.",
+        )
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Directions",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text=vignette.source_text,
+            passages=[vignette.source_text],
+            vignettes=[vignette],
+            vignette_count=1,
+            illustration_directions="Focus on her hurried action.",
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+
+        self.assertTrue(state._vignette_needs_text_prep(vignette))
+        vignette.last_applied_illustration_directions = project.illustration_directions
+        self.assertFalse(state._vignette_needs_text_prep(vignette))
+        vignette.last_applied_illustration_directions = ""
+        vignette.prompt_manual = True
+        self.assertFalse(state._vignette_needs_text_prep(vignette))
 
     def test_save_vignette_prompt_updates_saved_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1120,6 +1341,65 @@ class AppStateTests(unittest.TestCase):
         reset_backend.assert_called_once()
         reset_llm.assert_called_once()
 
+    def test_chapter_text_prep_keeps_shared_pipeline_and_text_wrapper_warm(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Shared Text Prep Cache",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="One.",
+            passages=["One."],
+            vignettes=[VignetteView(1, "One.", PENDING_SCENE_BLURB, "", "pending", False, False)],
+            vignette_count=1,
+            bible=self._minimal_bible(),
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        job = ChapterTextPrepJob(
+            chapter_num=1,
+            chapter_folder="ch01",
+            chapter_title="Chapter 1",
+            followup=TextPrepFollowup.QUEUE_IMAGES,
+            jobs=[
+                PreviewGenerationJob(
+                    index=0,
+                    vignette_index=1,
+                    passage="One.",
+                    fallback_prompt="one prompt",
+                    seed=1,
+                    bible=self._minimal_bible(),
+                )
+            ],
+        )
+        config = GlobalConfig(
+            llm=LlmConfig(
+                backend="flux2_qwen_shared",
+                model_path="shared-components",
+                n_ctx=8192,
+                n_gpu_layers=-1,
+            ),
+            image_backend=ImageBackendConfig(
+                type="flux2_klein_base_shared_qwen_local",
+                model_path="base-model",
+                transformer_path="shared-components",
+            ),
+        )
+
+        with (
+            patch("models.config.load_global_config", return_value=config),
+            patch("pipeline.model_lifecycle.shared_pipeline_is_managed", return_value=True),
+            patch.object(state, "_release_image_model_for_text_task") as release_image,
+            patch("pipeline.preview_pipeline.reset_preview_llm_cache") as reset_llm,
+            patch(
+                "pipeline.preview_pipeline.prepare_preview_text_batch",
+                return_value={0: PreviewText("one prepared prompt", "One prepared blurb.", "standing", [])},
+            ),
+        ):
+            result = state._run_chapter_text_prep_job(job)
+
+        self.assertEqual(result.followup, TextPrepFollowup.QUEUE_IMAGES)
+        release_image.assert_called_once()
+        reset_llm.assert_not_called()
+
     def test_workflow_parse_requires_explicit_bible_analysis(self) -> None:
         project = NapkinArtProjectView(
             folder=Path(tempfile.gettempdir()),
@@ -1252,6 +1532,7 @@ class AppStateTests(unittest.TestCase):
             ],
             vignette_count=2,
             bible=self._minimal_bible(),
+            illustration_directions="Focus on the chapter's escalating action.",
         )
         state = AppState(project=project, auto_queue_missing=False)
         state.show_reparse_confirmation = True
@@ -1262,6 +1543,72 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(state.text_prep_queued, {(1, 0)})
         self.assertIsNotNone(state.generation_worker)
         self.assertEqual(state.generation_worker.pending_count(), 2)
+        with state.generation_worker._tasks.mutex:
+            text_tasks = [
+                queued.task
+                for queued in state.generation_worker._tasks.queue
+                if queued.task.kind == "chapter_text_prep"
+            ]
+        self.assertEqual(len(text_tasks), 1)
+        reparse_job = text_tasks[0].payload["job"].jobs[0]
+        self.assertEqual(reparse_job.scene_blurb, "")
+        self.assertEqual(reparse_job.animation_prompt, "")
+        self.assertEqual(
+            reparse_job.illustration_directions,
+            "Focus on the chapter's escalating action.",
+        )
+        self.assertEqual(reparse_job.fallback_prompt, passage_prompt("One."))
+        self.assertTrue(reparse_job.refresh_text)
+        self.assertTrue(reparse_job.use_llm)
+        self.assertFalse(reparse_job.preserve_prompt)
+        self.assertEqual(project.vignettes[0].blurb, PENDING_SCENE_BLURB)
+        self.assertTrue(project.vignettes[0].dirty)
+        self.assertEqual(project.vignettes[1].blurb, "Second complete scene.")
+        self.assertEqual(state.blurb, PENDING_SCENE_BLURB)
+
+    def test_confirmed_reparse_persists_pending_blurbs_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            project_data.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project_data, folder)
+            (folder / "input.txt").write_text("One. Two.", encoding="utf-8")
+            save_vignettes(
+                [
+                    Vignette(
+                        id="ch01_v001",
+                        chapter=1,
+                        index=1,
+                        source_text="One.",
+                        blurb="Old generated blurb.",
+                        image_prompt="old generated prompt",
+                        animation_prompt="Old generated motion.",
+                    ),
+                    Vignette(
+                        id="ch01_v002",
+                        chapter=1,
+                        index=2,
+                        source_text="Two.",
+                        blurb="Locked blurb.",
+                        image_prompt="locked prompt",
+                        animation_prompt="Locked motion.",
+                        locked=True,
+                    ),
+                ],
+                get_chapter_path(folder, 1),
+            )
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+            state.project.bible = self._minimal_bible()
+            state.show_reparse_confirmation = True
+
+            self.assertTrue(state.confirm_reparse_current_chapter(start_worker=False))
+            saved = load_vignettes(get_chapter_path(folder, 1))
+
+        self.assertEqual(state.project.vignettes[0].blurb, PENDING_SCENE_BLURB)
+        self.assertEqual(saved[0].blurb, PENDING_SCENE_BLURB)
+        self.assertTrue(saved[0].dirty)
+        self.assertEqual(state.project.vignettes[1].blurb, "Locked blurb.")
+        self.assertEqual(saved[1].blurb, "Locked blurb.")
 
     def test_vignette_word_count_handles_contractions_and_hyphens(self) -> None:
         self.assertEqual(_vignette_word_count("She can't leave the rain-soaked room."), 6)
@@ -1653,6 +2000,47 @@ class AppStateTests(unittest.TestCase):
         self.assertIsNotNone(state.generation_worker)
         self.assertEqual(state.generation_worker.pending_count(), 1)
 
+    def test_visible_analyze_action_opens_bible_and_uses_shared_analysis_path(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Analyze action",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="A stranger entered a room.",
+            passages=["A stranger entered a room."],
+            vignettes=[],
+            vignette_count=0,
+            bible=Bible(),
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        state.right_tool = None
+
+        with patch.object(state, "analyze_bible") as analyze:
+            state.analyze_bible_from_ui(start_worker=False)
+
+        self.assertEqual(state.right_tool, "world")
+        analyze.assert_called_once_with(force=True, start_worker=False)
+
+    def test_analyze_does_not_queue_duplicate_while_analysis_is_active(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Analyze deduplication",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="A stranger entered a room.",
+            passages=["A stranger entered a room."],
+            vignettes=[],
+            vignette_count=0,
+            bible=Bible(),
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        state.bible_analysis_task_id = "existing-task"
+
+        state.analyze_bible(force=True, start_worker=False)
+
+        self.assertEqual(state.bible_analysis_task_id, "existing-task")
+        self.assertIsNone(state.generation_worker)
+
     def test_bible_analysis_completion_resumes_text_prep_for_all_chapters(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir) / "ui_project"
@@ -1780,7 +2168,11 @@ class AppStateTests(unittest.TestCase):
                 chapter_title="Chapter 1",
                 input_text="",
                 passages=["One.", "Two.", "Three.", "Four."],
-                image_gen=ImageGenSettings(steps=21, resolution=(640, 768)),
+                image_gen=ImageGenSettings(
+                    steps=21,
+                    resolution=(640, 768),
+                    sampler="flow_match_euler",
+                ),
                 vignettes=[
                     VignetteView(1, "One.", "One.", "one prompt", "preview", False, False, preview_path=preview_path),
                     VignetteView(2, "Two.", "Two.", "two prompt", "pending", False, False),
@@ -1797,6 +2189,7 @@ class AppStateTests(unittest.TestCase):
 
         self.assertEqual([job.index for job in state.generation_jobs], [1, 3])
         self.assertEqual([(job.width, job.height, job.steps) for job in state.generation_jobs], [(640, 768, 21), (640, 768, 21)])
+        self.assertEqual([job.sampler for job in state.generation_jobs], ["flow_match_euler", "flow_match_euler"])
         self.assertIsNotNone(state.generation_worker)
         self.assertFalse(state.generation_worker.is_running())
         self.assertEqual(state.generation_worker.pending_count(), 3)
@@ -2153,6 +2546,7 @@ class AppStateTests(unittest.TestCase):
                     prompt="late LLM prompt",
                     blurb="New blurb.",
                     prompt_manual=False,
+                    applied_illustration_directions="Focus on action.",
                 )
             )
             saved = load_vignettes(chapter_path)[0]
@@ -2163,6 +2557,67 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(project.vignettes[0].blurb, "New blurb.")
         self.assertEqual(saved.image_prompt, "manual prompt")
         self.assertTrue(saved.prompt_manual)
+        self.assertEqual(saved.last_applied_illustration_directions, "")
+
+    def test_text_prep_records_the_applied_illustration_directions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            chapter_path = folder / "chapters" / "ch01"
+            direction = "Focus on mood and the oppressive narrow room."
+            save_vignettes(
+                [
+                    Vignette(
+                        id="v001",
+                        chapter=1,
+                        index=1,
+                        source_text="One.",
+                        blurb="Old blurb.",
+                        image_prompt="old generated prompt",
+                    )
+                ],
+                chapter_path,
+            )
+            view = VignetteView(
+                1,
+                "One.",
+                "Old blurb.",
+                "old generated prompt",
+                "preview",
+                True,
+                False,
+            )
+            project = NapkinArtProjectView(
+                folder=folder,
+                name="Applied Directions",
+                mode="illustrate",
+                chapter_title="Chapter 1",
+                input_text="",
+                passages=["One."],
+                vignettes=[view],
+                vignette_count=1,
+                bible=self._minimal_bible(),
+                illustration_directions=direction,
+            )
+            state = AppState(project=project, auto_queue_missing=False)
+
+            applied = state._apply_text_prep_result(
+                PreviewGenerationResult(
+                    index=0,
+                    vignette_index=1,
+                    chapter_num=1,
+                    source_text="One.",
+                    prompt="new generated prompt",
+                    blurb="New blurb.",
+                    animation_prompt="A faint light shift.",
+                    applied_illustration_directions=direction,
+                )
+            )
+            saved = load_vignettes(chapter_path)[0]
+
+        self.assertTrue(applied)
+        self.assertEqual(view.last_applied_illustration_directions, direction)
+        self.assertEqual(saved.last_applied_illustration_directions, direction)
+        self.assertFalse(state._vignette_needs_text_prep(view))
 
     def test_negative_prompt_edit_marks_vignette_dirty_and_disables_llm_prompt_pass(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2626,6 +3081,29 @@ class AppStateTests(unittest.TestCase):
 
         self.assertEqual(state.status, "vignette 1: Writing scene blurb 2/4")
 
+    def test_token_progress_updates_status_as_percentage(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path("project"),
+            name="Progress State",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="",
+            passages=["First."],
+            vignettes=[VignetteView(1, "First.", "First.", "first prompt", "queued", False, False)],
+            vignette_count=1,
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        key = (1, 0)
+        state.generation_queued.add(key)
+        state.active_generation_key = key
+        state.generation_progress_updates.put(
+            (key, ImageProgress("llm_render", "Writing scenes - 304/608 tokens", 52, 100))
+        )
+
+        state._drain_generation_progress_updates()
+
+        self.assertEqual(state.status, "vignette 1: Writing scenes - 304/608 tokens 52%")
+
     def test_task_scoped_progress_updates_status_text(self) -> None:
         project = NapkinArtProjectView(
             folder=Path("project"),
@@ -2967,6 +3445,54 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(saved.mode_options["illustrate"]["target_vignettes_per_chapter"], 14)
         self.assertEqual(state.manuscript_status, "scene target saved")
 
+    def test_generation_options_persist_to_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            project_data.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project_data, folder)
+            (folder / "input.txt").write_text("Chapter 1\n\nA scene.", encoding="utf-8")
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+
+            state.set_generation_steps(18)
+            state.set_generation_resolution(768, 768)
+            state.set_generation_sampler("flow_match_euler")
+            saved = load_project(folder)
+
+        self.assertEqual(state.project.image_gen.steps, 18)
+        self.assertEqual(state.project.image_gen.resolution, (768, 768))
+        self.assertEqual(saved.image_gen.steps, 18)
+        self.assertEqual(saved.image_gen.resolution, (768, 768))
+        self.assertEqual(state.project.image_gen.sampler, "flow_match_euler")
+        self.assertEqual(saved.image_gen.sampler, "flow_match_euler")
+
+    def test_generation_step_control_clamps_to_supported_range(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            save_project(project_data, folder)
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+
+            state.set_generation_steps(500)
+            saved = load_project(folder)
+
+        self.assertEqual(state.project.image_gen.steps, 50)
+        self.assertEqual(saved.image_gen.steps, 50)
+
+    def test_largest_generation_preset_stays_below_two_megapixels(self) -> None:
+        from pipeline.preview_pipeline import scene_resolution_for_aspect
+        from ui.app import GENERATION_RESOLUTION_PRESETS
+
+        largest = GENERATION_RESOLUTION_PRESETS[-1]
+        portrait = scene_resolution_for_aspect(*largest, "portrait")
+        landscape = scene_resolution_for_aspect(*largest, "landscape")
+
+        self.assertEqual(largest, (1280, 1280))
+        self.assertEqual(portrait, (1200, 1600))
+        self.assertEqual(landscape, (1600, 1200))
+        self.assertLessEqual(portrait[0] * portrait[1], 2_000_000)
+        self.assertLessEqual(landscape[0] * landscape[1], 2_000_000)
+
     def test_resegment_warns_then_clears_queue_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir) / "ui_project"
@@ -3066,12 +3592,22 @@ class AppStateTests(unittest.TestCase):
                 state.model_image_path = str(checkpoint)
                 state.model_transformer_path = ""
 
-                self.assertTrue(state.apply_model_settings())
+                with (
+                    patch("pipeline.generation.reset_backend_cache") as reset_image,
+                    patch("pipeline.llm.reset_text_llm_cache") as reset_text,
+                    patch("pipeline.flux2_qwen_runtime.reset_shared_flux2_qwen_runtime") as reset_shared,
+                    patch("pipeline.generation.preload_shared_flux2_qwen_pipeline") as preload,
+                ):
+                    self.assertTrue(state.apply_model_settings())
                 saved = load_global_config()
 
                 self.assertEqual(saved.image_backend.type, "flux2_klein_fp8_local")
                 self.assertEqual(saved.image_backend.model_path, str(checkpoint))
-                self.assertIn("Single-file checkpoint", state.model_status)
+                self.assertIn("Restart Napkin Art", state.model_status)
+                reset_image.assert_not_called()
+                reset_text.assert_not_called()
+                reset_shared.assert_not_called()
+                preload.assert_not_called()
             finally:
                 if old_home is None:
                     os.environ.pop("NAPKIN_ART_HOME", None)
@@ -3119,7 +3655,7 @@ class AppStateTests(unittest.TestCase):
 
                 self.assertEqual(saved.image_backend.type, "sdxl_local")
                 self.assertEqual(saved.image_backend.model_path, str(checkpoint))
-                self.assertIn("Single-file SDXL checkpoint", state.model_status)
+                self.assertIn("Restart Napkin Art", state.model_status)
             finally:
                 if old_home is None:
                     os.environ.pop("NAPKIN_ART_HOME", None)
@@ -3220,7 +3756,13 @@ class AppStateTests(unittest.TestCase):
 
         self.assertNotEqual(blurb, source)
         self.assertIn("image centers on", blurb.lower())
-        self.assertTrue(is_usable_scene_blurb(blurb, source))
+        self.assertFalse(is_usable_scene_blurb(blurb, source))
+        self.assertTrue(
+            is_usable_scene_blurb(
+                "A Genevese narrator stands with his distinguished family inside their period home.",
+                source,
+            )
+        )
         self.assertFalse(is_usable_scene_blurb(source, source))
         self.assertEqual(normalize_scene_blurb("Blurb: a moonlit study"), "a moonlit study.")
 

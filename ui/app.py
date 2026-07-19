@@ -4,6 +4,7 @@ import argparse
 import math
 import re
 import shutil
+import threading
 import textwrap
 import time
 from dataclasses import dataclass, field
@@ -11,10 +12,18 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty, Queue
 
-from imgui_bundle import ImVec2, hello_imgui, imgui
+from imgui_bundle import ImVec2, ImVec4, hello_imgui, imgui
 
 from bible.bible import Bible, Character, Location, save_bible
-from bible.project import add_recent_project, init_project_folder, is_napkin_art_project, load_project, save_project
+from bible.project import (
+    DEFAULT_IMAGE_SAMPLER,
+    IMAGE_SAMPLERS,
+    add_recent_project,
+    init_project_folder,
+    is_napkin_art_project,
+    load_project,
+    save_project,
+)
 from bible.vignette import LoraActive, Vignette, VignetteStatus, load_version, load_vignettes, save_vignettes
 from pipeline.animation import (
     ANIMATION_FPS,
@@ -51,6 +60,7 @@ from .app_state import (
     preview_spec,
     prompt_builder_for_mode,
     save_vignette_blurb,
+    save_project_illustration_directions,
     save_vignette_lock,
     save_vignette_negative_prompt,
     save_vignette_prompt,
@@ -78,6 +88,34 @@ TOOLBAR_WIDTH = 56.0
 TOOLBAR_BUTTON_SIZE = ImVec2(44.0, 44.0)
 TOOLBAR_ICON_SIZE = 26.0
 INLINE_ICON_BUTTON_SIZE = ImVec2(24.0, 24.0)
+GENERATION_STEP_MIN = 1
+GENERATION_STEP_MAX = 50
+GENERATION_RESOLUTION_PRESETS: tuple[tuple[int, int], ...] = (
+    (384, 384),
+    (512, 512),
+    (640, 640),
+    (768, 768),
+    (1024, 1024),
+    (1152, 1152),
+    (1280, 1280),
+)
+GENERATION_SAMPLER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("res_multistep", "RES multistep"),
+    ("flow_match_euler", "Flow-match Euler"),
+)
+
+STARTUP_STAGE_WINDOWS: dict[str, tuple[float, float, float]] = {
+    "preparing": (0.00, 0.03, 0.8),
+    "combined_start": (0.03, 0.06, 1.0),
+    "shared_qwen_load": (0.06, 0.24, 18.0),
+    "transformer_load_single_file": (0.24, 0.82, 45.0),
+    "vae_load": (0.82, 0.91, 8.0),
+    "scheduler_load": (0.91, 0.94, 2.0),
+    "pipeline_assemble": (0.94, 0.98, 3.0),
+    "disable_progress_bar": (0.98, 0.985, 0.5),
+    "connecting_text": (0.985, 0.995, 1.0),
+    "ready": (1.0, 1.0, 1.0),
+}
 INLINE_ICON_SIZE = 15.0
 
 LEFT_TOOLBAR_ITEMS = (
@@ -113,6 +151,7 @@ class PreviewGenerationJob:
     fallback_prompt: str = ""
     negative_prompt: str = ""
     scene_blurb: str = ""
+    illustration_directions: str = ""
     seed: int = 0
     output_path: Path | None = None
     force: bool = False
@@ -120,10 +159,12 @@ class PreviewGenerationJob:
     steps: int = 16
     width: int = 512
     height: int = 512
+    sampler: str = DEFAULT_IMAGE_SAMPLER
     bible: Bible | None = None
     entity_ids: list[str] = field(default_factory=list)
     loras_enabled: list[str] = field(default_factory=list)
     preserve_prompt: bool = False
+    refresh_text: bool = False
     prompt_manual: bool = False
     aspect_ratio: str = "square"
     animation_prompt: str = ""
@@ -196,6 +237,7 @@ class PreviewGenerationResult:
     prompt_manual: bool = False
     aspect_ratio: str = "square"
     animation_prompt: str = ""
+    applied_illustration_directions: str | None = None
     error: str | None = None
 
 
@@ -294,6 +336,8 @@ class AppState:
     model_transformer_path: str = ""
     model_status: str = ""
     model_error: str = ""
+    ui_text_scale: float = 1.0
+    ui_settings_error: str = ""
     toolbar_icons: dict[str, Texture] = field(default_factory=dict)
     portrait_textures: dict[str, Texture] = field(default_factory=dict)
     portrait_task_id: str | None = None
@@ -320,6 +364,7 @@ class AppState:
     animation_texture: AnimatedTexture | None = None
 
     def __post_init__(self) -> None:
+        self.load_ui_settings()
         self.manuscript_draft = self.project.input_text
         self.target_vignettes_per_chapter = target_vignettes_per_chapter(self.project)
         self.expanded_chapters.update(chapter.chapter for chapter in self.project.chapters)
@@ -331,11 +376,40 @@ class AppState:
     def current_vignette(self) -> VignetteView:
         return self.project.vignettes[self.selected_passage]
 
-    def _load_backend_label(self) -> str:
+    def load_ui_settings(self) -> None:
         try:
-            from models.config import find_image_quality_preset, load_global_config
+            from models.config import load_global_config
+
+            self.ui_text_scale = load_global_config().ui.text_scale
+            self.ui_settings_error = ""
+        except Exception as exc:
+            self.ui_text_scale = 1.0
+            self.ui_settings_error = f"Could not load appearance settings: {exc}"
+
+    def set_ui_text_scale(self, value: float, *, persist: bool = True) -> bool:
+        from models.config import clamp_ui_text_scale
+
+        self.ui_text_scale = clamp_ui_text_scale(value)
+        if not persist:
+            return True
+        try:
+            from models.config import load_global_config, save_global_config
 
             config = load_global_config()
+            config.ui.text_scale = self.ui_text_scale
+            save_global_config(config)
+            self.ui_settings_error = ""
+            return True
+        except Exception as exc:
+            self.ui_settings_error = f"Could not save appearance settings: {exc}"
+            return False
+
+    def _load_backend_label(self) -> str:
+        try:
+            from models.config import find_image_quality_preset
+            from pipeline.model_lifecycle import runtime_config
+
+            config = runtime_config()
             quality = find_image_quality_preset(config.image_backend)
             if quality is not None:
                 return f"{quality.label} quality"
@@ -346,6 +420,10 @@ class AppState:
             return "Flux local"
         if backend_type == "flux2_klein_local":
             return "FLUX.2 Klein"
+        if backend_type == "flux2_klein_base_local":
+            return "FLUX.2 Klein Base 9B"
+        if backend_type == "flux2_klein_base_shared_qwen_local":
+            return "FLUX.2 Klein Base 9B + shared Qwen"
         if backend_type == "flux2_klein_layerwise_fp8_local":
             return "FLUX.2 Klein layerwise FP8"
         if backend_type == "flux2_klein_fp8_local":
@@ -382,6 +460,7 @@ class AppState:
                 folder=self.project.chapter_folder,
                 passages=self.project.passages,
                 vignettes=self.project.vignettes,
+                illustration_directions=self.project.illustration_directions,
             )
         return None
 
@@ -532,9 +611,14 @@ class AppState:
             release_texture(texture)
         self.portrait_textures.clear()
 
-    def shutdown(self) -> None:
+    def close_project(self, *, wait_for_inference: bool = False) -> None:
+        """Stop project work without touching process-owned model memory."""
         if self.generation_worker is not None:
-            self.generation_worker.stop(wait=False, cancel_pending=True)
+            self.generation_worker.stop(
+                wait=wait_for_inference,
+                cancel_pending=True,
+                timeout_seconds=None if wait_for_inference else 5.0,
+            )
         self.segment_task_id = None
         self.segment_task_chapter_num = None
         self.segment_task_chapters.clear()
@@ -542,10 +626,13 @@ class AppState:
         self.clear_animation_texture()
         self.clear_toolbar_icons()
         self.clear_portrait_textures()
-        try:
-            from pipeline.generation import reset_backend_cache
 
-            reset_backend_cache()
+    def shutdown(self) -> None:
+        self.close_project(wait_for_inference=True)
+        try:
+            from pipeline.model_lifecycle import shutdown_models
+
+            shutdown_models()
         except Exception:
             pass
 
@@ -629,6 +716,7 @@ class AppState:
             source_text=view.source_text,
             blurb=view.blurb,
             image_prompt=view.image_prompt,
+            last_applied_illustration_directions=view.last_applied_illustration_directions,
             animation_prompt=view.animation_prompt,
             negative_prompt=view.negative_prompt,
             seed=view.seed,
@@ -652,6 +740,7 @@ class AppState:
     def _refresh_view_from_saved(self, view: VignetteView, saved_vignette: Vignette, chapter_path: Path) -> None:
         view.blurb = saved_vignette.blurb or view.blurb
         view.image_prompt = saved_vignette.image_prompt or view.image_prompt
+        view.last_applied_illustration_directions = saved_vignette.last_applied_illustration_directions
         view.animation_prompt = saved_vignette.animation_prompt
         view.negative_prompt = saved_vignette.negative_prompt
         view.status = saved_vignette.status.value
@@ -684,6 +773,7 @@ class AppState:
         current = views[index]
         current.blurb = saved_vignette.blurb or current.blurb
         current.image_prompt = saved_vignette.image_prompt or current.image_prompt
+        current.last_applied_illustration_directions = saved_vignette.last_applied_illustration_directions
         current.animation_prompt = saved_vignette.animation_prompt
         current.negative_prompt = saved_vignette.negative_prompt
         current.status = saved_vignette.status.value
@@ -863,6 +953,8 @@ class AppState:
             return f"generating {scene}"
         label = progress.label.strip() or "Working"
         if progress.current is not None and progress.total:
+            if progress.total == 100:
+                return f"{scene}: {label} {progress.current}%"
             return f"{scene}: {label} {progress.current}/{progress.total}"
         return f"{scene}: {label}"
 
@@ -948,13 +1040,29 @@ class AppState:
             add_if_missing(index)
         return ordered
 
-    def _vignette_needs_text_prep(self, vignette: VignetteView, allow_locked: bool = False) -> bool:
+    def _vignette_needs_text_prep(
+        self,
+        vignette: VignetteView,
+        allow_locked: bool = False,
+        illustration_directions: str | None = None,
+    ) -> bool:
         from pipeline.preview_pipeline import is_generic_fallback_prompt, is_output_template_placeholder
 
         if vignette.locked and not allow_locked:
             return False
         if not vignette.source_text.strip():
             return False
+        active_directions = (
+            self.project.illustration_directions
+            if illustration_directions is None
+            else illustration_directions
+        )
+        if (
+            not vignette.prompt_manual
+            and active_directions.strip()
+            != vignette.last_applied_illustration_directions.strip()
+        ):
+            return True
         if not vignette.image_prompt.strip():
             return True
         if not vignette.prompt_manual and is_output_template_placeholder(vignette.image_prompt):
@@ -988,7 +1096,11 @@ class AppState:
             key = self._generation_key(index, target_chapter_num)
             if key in self.generation_queued or key in self.text_prep_queued:
                 return
-            if self._vignette_needs_text_prep(chapter.vignettes[index], allow_locked=allow_locked):
+            if self._vignette_needs_text_prep(
+                chapter.vignettes[index],
+                allow_locked=allow_locked,
+                illustration_directions=self.project.illustration_directions,
+            ):
                 ordered.append(index)
 
         if prioritize_current and target_chapter_num == self.project.chapter_num:
@@ -1166,12 +1278,19 @@ class AppState:
             prompt = self.prompt if is_selected_scene else vignette.image_prompt or passage_prompt(vignette.source_text)
             negative_prompt = ""
             scene_blurb = self.blurb if is_selected_scene else vignette.blurb
+            animation_prompt = vignette.animation_prompt
             seed = vignette.seed or self.seed + index
             needs_text_prep = reparse_all or self._vignette_needs_text_prep(
                 vignette,
                 allow_locked=is_selected_scene,
+                illustration_directions=self.project.illustration_directions,
             )
             preserve_existing_prompt = vignette.prompt_manual or not needs_text_prep
+            if reparse_all:
+                scene_blurb = ""
+                animation_prompt = ""
+                if not vignette.prompt_manual:
+                    prompt = passage_prompt(vignette.source_text)
             jobs.append(
                 PreviewGenerationJob(
                     index=index,
@@ -1184,19 +1303,22 @@ class AppState:
                     fallback_prompt=prompt,
                     negative_prompt=negative_prompt,
                     scene_blurb=scene_blurb,
-                    animation_prompt=vignette.animation_prompt,
+                    illustration_directions=self.project.illustration_directions,
                     seed=seed,
                     output_path=self._next_preview_output_path(vignette, target_chapter_num, chapter.folder),
-                    use_llm=self.use_llm and not preserve_existing_prompt,
+                    use_llm=self.use_llm and (reparse_all or not preserve_existing_prompt),
                     steps=self.project.image_gen.steps,
                     width=width,
                     height=height,
+                    sampler=self.project.image_gen.sampler,
                     bible=bible_snapshot,
                     entity_ids=list(vignette.entities_present),
                     loras_enabled=list(self.project.loras_enabled),
                     preserve_prompt=preserve_existing_prompt,
+                    refresh_text=reparse_all,
                     prompt_manual=vignette.prompt_manual,
                     aspect_ratio=vignette.aspect_ratio,
+                    animation_prompt=animation_prompt,
                 )
             )
             keys.append(key)
@@ -1284,6 +1406,7 @@ class AppState:
             fallback_prompt=prompt,
             negative_prompt=negative_prompt,
             scene_blurb=scene_blurb,
+            illustration_directions=self.project.illustration_directions,
             animation_prompt=vignette.animation_prompt,
             seed=seed,
             output_path=self._next_preview_output_path(vignette, target_chapter_num, chapter.folder),
@@ -1292,6 +1415,7 @@ class AppState:
             steps=self.project.image_gen.steps,
             width=width,
             height=height,
+            sampler=self.project.image_gen.sampler,
             bible=bible_snapshot,
             entity_ids=list(vignette.entities_present),
             loras_enabled=list(self.project.loras_enabled),
@@ -1382,6 +1506,33 @@ class AppState:
         self.show_reparse_confirmation = False
         self.status = "ready"
 
+    def _mark_reparse_blurbs_pending(self, chapter_num: int) -> int:
+        chapter = self._chapter_by_num(chapter_num)
+        if chapter is None:
+            return 0
+        changed = 0
+        selected_changed = False
+        for index, vignette in enumerate(chapter.vignettes):
+            if vignette.locked or not vignette.source_text.strip():
+                continue
+            vignette.blurb = PENDING_SCENE_BLURB
+            vignette.dirty = True
+            save_vignette_blurb(
+                self.project.folder,
+                vignette.index,
+                PENDING_SCENE_BLURB,
+                chapter_num,
+            )
+            changed += 1
+            if chapter_num == self.project.chapter_num and index == self.selected_passage:
+                selected_changed = True
+        if selected_changed:
+            self.blurb = PENDING_SCENE_BLURB
+            self.blurb_draft = PENDING_SCENE_BLURB
+            self.blurb_editing = False
+            self.blurb_pending = False
+        return changed
+
     def parse_current_chapter(self, start_worker: bool = True, reparse_all: bool = False) -> bool:
         if self.segment_task_chapters:
             self.status = "wait for segmentation"
@@ -1406,6 +1557,8 @@ class AppState:
             if self.status != "LLM disabled; no scene text parsed":
                 self.status = "no scenes need parsing"
             return False
+        if reparse_all:
+            self._mark_reparse_blurbs_pending(self.project.chapter_num)
         return True
 
     def generate_current_chapter_images(self, start_worker: bool = True) -> bool:
@@ -1509,18 +1662,26 @@ class AppState:
 
     @staticmethod
     def _release_image_model_for_text_task() -> None:
-        """Switch to text-model residency without ever overlapping the local image model."""
+        """Release an incompatible image model before a text task."""
+        from pipeline.model_lifecycle import runtime_config, shared_pipeline_is_managed
         from pipeline.generation import backend_cache_is_loaded, reset_backend_cache
 
-        if backend_cache_is_loaded():
+        if shared_pipeline_is_managed():
+            return
+        config = runtime_config()
+        if backend_cache_is_loaded(config.image_backend):
             reset_backend_cache()
 
     @staticmethod
     def _release_text_model_for_image_task() -> None:
-        """Switch to image-model residency without ever overlapping the parser LLM."""
+        """Release an incompatible parser model before an image task."""
+        from pipeline.model_lifecycle import runtime_config, shared_pipeline_is_managed
         from pipeline.llm import reset_text_llm_cache, text_llm_cache_is_loaded
 
-        if text_llm_cache_is_loaded():
+        if shared_pipeline_is_managed():
+            return
+        config = runtime_config()
+        if text_llm_cache_is_loaded(config.llm):
             reset_text_llm_cache()
 
     @staticmethod
@@ -1672,6 +1833,11 @@ class AppState:
                 elapsed_seconds=elapsed_seconds,
                 prompt_manual=scene_job.prompt_manual,
                 aspect_ratio=text.aspect_ratio,
+                applied_illustration_directions=(
+                    scene_job.illustration_directions
+                    if scene_job.use_llm and not scene_job.preserve_prompt
+                    else None
+                ),
             )
 
         def result_from_error(scene_job: PreviewGenerationJob, started_at: float, error: str) -> PreviewGenerationResult:
@@ -1705,8 +1871,14 @@ class AppState:
                 started_at_by_index[scene_job.index] = started_at
                 jobs_by_index[scene_job.index] = scene_job
                 key = (scene_job.chapter_num, scene_job.index)
+                text_progress_total = 100 if scene_job.use_llm else 4
                 self.generation_progress_updates.put(
-                    (epoch, task_id, key, ImageProgress("text_start", "Preparing scene text", 0, 4))
+                    (
+                        epoch,
+                        task_id,
+                        key,
+                        ImageProgress("text_start", "Preparing scene text", 0, text_progress_total),
+                    )
                 )
 
                 if not scene_job.passage.strip():
@@ -1719,12 +1891,14 @@ class AppState:
                             passage=scene_job.passage,
                             fallback_prompt=scene_job.fallback_prompt or passage_prompt(scene_job.passage),
                             scene_blurb=scene_job.scene_blurb,
+                            illustration_directions=scene_job.illustration_directions,
                             scene_animation_prompt=scene_job.animation_prompt,
                             scene_negative_prompt=scene_job.negative_prompt,
                             entity_ids=scene_job.entity_ids,
                             project_folder=scene_job.project_folder,
                             loras_enabled=scene_job.loras_enabled,
                             preserve_prompt=scene_job.preserve_prompt,
+                            refresh_text=scene_job.refresh_text,
                             aspect_ratio=scene_job.aspect_ratio,
                         )
                     )
@@ -1766,6 +1940,7 @@ class AppState:
                         fallback_prompt=scene_job.fallback_prompt or passage_prompt(scene_job.passage),
                         use_llm=scene_job.use_llm,
                         scene_blurb=scene_job.scene_blurb,
+                        illustration_directions=scene_job.illustration_directions,
                         scene_animation_prompt=scene_job.animation_prompt,
                         scene_negative_prompt=scene_job.negative_prompt,
                         bible=scene_job.bible,
@@ -1784,7 +1959,10 @@ class AppState:
                     results_by_index[scene_job.index] = result_from_error(scene_job, started_at, str(exc))
         finally:
             if job.followup == TextPrepFollowup.QUEUE_IMAGES:
-                reset_preview_llm_cache()
+                from pipeline.model_lifecycle import shared_pipeline_is_managed
+
+                if not shared_pipeline_is_managed():
+                    reset_preview_llm_cache()
         results = [
             results_by_index[scene_job.index]
             for scene_job in job.jobs
@@ -1847,11 +2025,13 @@ class AppState:
                 width=job.width,
                 height=job.height,
                 steps=job.steps,
+                sampler=job.sampler,
                 project_folder=job.project_folder,
                 loras_enabled=job.loras_enabled,
                 preserve_prompt=job.preserve_prompt,
                 aspect_ratio=job.aspect_ratio,
                 scene_animation_prompt=job.animation_prompt,
+                illustration_directions=job.illustration_directions,
                 require_character_portraits=True,
                 progress_callback=progress_callback,
             )
@@ -1884,6 +2064,9 @@ class AppState:
                 backend_metadata=backend_metadata,
                 prompt_manual=job.prompt_manual,
                 aspect_ratio=result_aspect_ratio,
+                applied_illustration_directions=(
+                    job.illustration_directions if job.use_llm and not job.preserve_prompt else None
+                ),
             )
         except Exception as exc:
             return PreviewGenerationResult(
@@ -1919,6 +2102,8 @@ class AppState:
         saved_vignette.image_prompt = result.prompt or (
             view.image_prompt if view is not None else saved_vignette.image_prompt
         )
+        if result.applied_illustration_directions is not None:
+            saved_vignette.last_applied_illustration_directions = result.applied_illustration_directions
         saved_vignette.animation_prompt = result.animation_prompt or (
             view.animation_prompt if view is not None else saved_vignette.animation_prompt
         )
@@ -2208,6 +2393,8 @@ class AppState:
         preserve_manual_prompt = vignette.prompt_manual and not result.prompt_manual
         if result.prompt and not preserve_manual_prompt:
             vignette.image_prompt = result.prompt
+        if result.applied_illustration_directions is not None and not preserve_manual_prompt:
+            vignette.last_applied_illustration_directions = result.applied_illustration_directions
         if result.animation_prompt:
             vignette.animation_prompt = result.animation_prompt
         vignette.aspect_ratio = result.aspect_ratio
@@ -2231,6 +2418,7 @@ class AppState:
         saved_vignette.source_text = result.source_text or vignette.source_text
         saved_vignette.blurb = vignette.blurb
         saved_vignette.image_prompt = vignette.image_prompt
+        saved_vignette.last_applied_illustration_directions = vignette.last_applied_illustration_directions
         saved_vignette.animation_prompt = vignette.animation_prompt
         saved_vignette.negative_prompt = ""
         saved_vignette.aspect_ratio = vignette.aspect_ratio
@@ -2839,6 +3027,30 @@ class AppState:
         except Exception as exc:
             self.manuscript_status = f"scene target not saved: {str(exc)[:80]}"
 
+    def _save_generation_options(self) -> None:
+        try:
+            project_data = load_project(self.project.folder)
+            project_data.image_gen.steps = self.project.image_gen.steps
+            project_data.image_gen.resolution = self.project.image_gen.resolution
+            project_data.image_gen.sampler = self.project.image_gen.sampler
+            save_project(project_data, self.project.folder)
+            self.status = "generation options saved"
+        except Exception as exc:
+            self.status = f"generation options not saved: {str(exc)[:80]}"
+
+    def set_generation_steps(self, value: int) -> None:
+        self.project.image_gen.steps = max(GENERATION_STEP_MIN, min(GENERATION_STEP_MAX, int(value)))
+        self._save_generation_options()
+
+    def set_generation_resolution(self, width: int, height: int) -> None:
+        self.project.image_gen.resolution = (max(64, int(width)), max(64, int(height)))
+        self._save_generation_options()
+
+    def set_generation_sampler(self, sampler: str) -> None:
+        normalized = str(sampler).strip().lower()
+        self.project.image_gen.sampler = normalized if normalized in IMAGE_SAMPLERS else DEFAULT_IMAGE_SAMPLER
+        self._save_generation_options()
+
     def resegment_current_chapter(
         self,
         force: bool = False,
@@ -2903,8 +3115,7 @@ class AppState:
 
     def analyze_from_cover_page(self) -> None:
         self.show_cover_page = False
-        self.right_tool = "world"
-        self.analyze_bible(force=True)
+        self.analyze_bible_from_ui()
 
     def edit_from_cover_page(self) -> None:
         self.show_cover_page = False
@@ -2942,10 +3153,10 @@ class AppState:
             self.animation_status = "animation needs an image"
             return False
         try:
-            from models.config import load_global_config
             from pipeline.generation import FLUX_REFERENCE_BACKEND_TYPES
+            from pipeline.model_lifecycle import runtime_config
 
-            backend_type = load_global_config().image_backend.type
+            backend_type = runtime_config().image_backend.type
         except Exception as exc:
             self.animation_error = f"Could not inspect the image backend: {exc}"
             self.animation_status = "animation not started"
@@ -3059,6 +3270,27 @@ class AppState:
         vignette = self.current_vignette()
         vignette.locked = locked
         save_vignette_lock(self.project.folder, vignette.index, locked, chapter_num=self.project.chapter_num)
+
+    def set_project_illustration_directions(self, value: str) -> None:
+        self.project.illustration_directions = value
+        for chapter in self.project.chapters:
+            chapter.illustration_directions = value
+            for vignette in chapter.vignettes:
+                if not vignette.locked:
+                    vignette.dirty = True
+            chapter_path = self._chapter_path(chapter.chapter, chapter.folder)
+            if (chapter_path / "vignettes.json").exists():
+                saved_vignettes = load_vignettes(chapter_path)
+                for vignette in saved_vignettes:
+                    if not vignette.locked:
+                        vignette.dirty = True
+                save_vignettes(saved_vignettes, chapter_path)
+        save_project_illustration_directions(self.project.folder, value)
+        self.status = "project illustration direction saved"
+
+    def set_chapter_illustration_directions(self, value: str) -> None:
+        """Compatibility alias for callers from projects with chapter-scoped directions."""
+        self.set_project_illustration_directions(value)
 
     def begin_blurb_edit(self) -> None:
         self.blurb_draft = textwrap.fill(" ".join(self.blurb.split()), width=72)
@@ -3190,6 +3422,8 @@ class AppState:
                 style_context=style_context,
                 seed=max(1, self.seed + index * 7919),
                 count=1,
+                steps=self.project.image_gen.steps,
+                sampler=self.project.image_gen.sampler,
             )
             for index, (character_id, character) in enumerate(missing)
         ]
@@ -3230,6 +3464,8 @@ class AppState:
             style_context=style_contract_prose(self.project.bible),
             seed=max(1, self.seed),
             count=PORTRAIT_COUNT,
+            steps=self.project.image_gen.steps,
+            sampler=self.project.image_gen.sampler,
         )
         worker = self._ensure_generation_worker()
         task = WorkerTask(
@@ -3474,11 +3710,11 @@ class AppState:
             lora_compatibility_message,
             resolve_lora_weight_path,
         )
-        from models.config import load_global_config
-
         try:
             registry = load_registry(self.project.folder)
-            backend_type = load_global_config().image_backend.type
+            from pipeline.model_lifecycle import runtime_config
+
+            backend_type = runtime_config().image_backend.type
         except Exception as exc:
             self.lora_error = f"LoRA check failed: {exc}"
             self.lora_status = ""
@@ -3540,7 +3776,7 @@ class AppState:
         return not has_world and not bible.characters and not bible.locations
 
     def analyze_bible(self, force: bool = False, start_worker: bool = True) -> None:
-        if self.bible_analysis_task_id is not None and not force:
+        if self.bible_analysis_task_id is not None:
             return
         worker = self._ensure_generation_worker()
         task = WorkerTask(
@@ -3554,6 +3790,12 @@ class AppState:
         if start_worker:
             worker.start()
         self.status = self._queue_status_text()
+
+    def analyze_bible_from_ui(self, start_worker: bool = True) -> None:
+        """Shared action for every visible Analyze control."""
+        if self.right_tool is None:
+            self.right_tool = "world"
+        self.analyze_bible(force=True, start_worker=start_worker)
 
     def ensure_bible_analysis(self) -> None:
         if self.bible_is_empty() and not self.bible_status.startswith("analysis failed"):
@@ -3722,7 +3964,12 @@ class AppState:
         self.model_error = ""
 
     def apply_model_settings(self) -> bool:
-        from models.config import ImageBackendConfig, LlmConfig, load_global_config, save_global_config
+        from models.config import (
+            ImageBackendConfig,
+            LlmConfig,
+            load_global_config,
+            save_global_config,
+        )
 
         try:
             n_ctx = max(512, int(self.model_llm_n_ctx))
@@ -3754,35 +4001,12 @@ class AppState:
                 api_key=config.image_backend.api_key,
             )
             save_global_config(config)
-
-            from pipeline.generation import reset_backend_cache
-            from pipeline.preview_pipeline import reset_preview_llm_cache
-
-            reset_preview_llm_cache()
-            reset_backend_cache()
             self.model_llm_n_ctx = n_ctx
             self.model_llm_n_gpu_layers = n_gpu_layers
             self.backend_label = self._load_backend_label()
             self.model_settings_loaded = False
             self.load_model_settings(force=True)
-            if image_model is not None and image_model.suffix.lower() == ".safetensors" and image_backend == "sdxl_local":
-                self.model_status = (
-                    "Model settings saved. Single-file SDXL checkpoint will load on the next generation."
-                )
-            elif (
-                image_model is not None
-                and image_model.suffix.lower() == ".safetensors"
-                and image_backend in {"flux2_klein_fp8_local", "flux2_klein_kv_fp8_local"}
-            ):
-                self.model_status = (
-                    "Model settings saved. Single-file checkpoint will load through FLUX.2 Klein FP8."
-                )
-            elif image_model is not None and image_model.suffix.lower() == ".safetensors":
-                self.model_status = (
-                    "Model settings saved. Single-file checkpoint will load through the selected backend."
-                )
-            else:
-                self.model_status = "Model settings saved. The next generation will load the selected models."
+            self.model_status = "Model settings saved. Restart Napkin Art to use them."
             self.model_error = ""
             return True
         except Exception as exc:
@@ -4382,6 +4606,8 @@ def _pending_image_overlay_label(state: AppState, current: VignetteView, browsin
         if progress is not None:
             label = progress.label.strip() or "Generating new image"
             if progress.current is not None and progress.total:
+                if progress.total == 100:
+                    return f"{label} {progress.current}%"
                 return f"{label} {progress.current}/{progress.total}"
             return label
         return "Generating new image"
@@ -4685,7 +4911,10 @@ def _draw_character_portrait_section(state: AppState, character: Character, widt
     imgui.separator()
     imgui.spacing()
     imgui.text("Add portrait")
-    imgui.text_disabled("Four quick 128 x 128 face options; the chosen face anchors future scenes.")
+    imgui.text_disabled(
+        f"Four 128 x 128 face options at {state.project.image_gen.steps} steps; "
+        "the chosen face anchors future scenes."
+    )
 
     portrait_path: Path | None = None
     if character.portrait_path:
@@ -4901,10 +5130,13 @@ def _model_name(path_value: str | None) -> str:
 def _models_used_text() -> str:
     try:
         from models.config import global_config_path, load_global_config
+        from pipeline.model_lifecycle import lifecycle_state, runtime_config
 
-        config = load_global_config()
+        config = runtime_config()
+        saved_config = load_global_config()
         lines = [
             f"Config: {_display_path(str(global_config_path()))}",
+            f"Lifecycle: {lifecycle_state()}",
             f"LLM backend: {config.llm.backend}",
             f"LLM model: {_model_name(config.llm.model_path)}",
             f"LLM path: {_display_path(config.llm.model_path)}",
@@ -4919,6 +5151,8 @@ def _models_used_text() -> str:
                     f"Transformer path: {_display_path(config.image_backend.transformer_path)}",
                 ]
             )
+        if saved_config.to_dict() != config.to_dict():
+            lines.append("Pending model settings: saved; restart required")
         lines.append("Execution: GPU only; CPU/offload fallback disabled")
         return "\n".join(lines)
     except Exception as exc:
@@ -5109,6 +5343,7 @@ def _model_settings_panel(state: AppState, width: float) -> None:
         imgui.text_disabled("Transformer: not set")
 
     imgui.spacing()
+    imgui.text_disabled("Apply saves model settings for the next launch; active model memory is not changed.")
     if imgui.button("Apply Models##model_apply", ImVec2(116.0, 30.0)):
         state.apply_model_settings()
     imgui.same_line()
@@ -5122,15 +5357,137 @@ def _model_settings_panel(state: AppState, width: float) -> None:
         imgui.text_colored((0.45, 0.76, 0.65, 1.0), state.model_status[:160])
 
 
+def _project_generation_settings_panel(state: AppState, width: float) -> None:
+    imgui.text_disabled("Project generation")
+    imgui.text_disabled("Shared scene defaults; steps and sampler also apply to 128 x 128 portraits.")
+
+    imgui.text("Denoise steps")
+    imgui.same_line()
+    imgui.set_next_item_width(120.0)
+    changed_steps, steps = imgui.input_int(
+        "##project_generation_steps",
+        state.project.image_gen.steps,
+        1,
+        5,
+    )
+    if changed_steps:
+        state.set_generation_steps(steps)
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(
+            f"Denoise steps for scenes and portraits ({GENERATION_STEP_MIN}-{GENERATION_STEP_MAX}). "
+            "More steps are slower; some distilled backends may cap this further."
+        )
+
+    imgui.text("Resolution")
+    imgui.same_line()
+    imgui.set_next_item_width(160.0)
+    current_resolution = state.project.image_gen.resolution
+    resolution_label = f"{current_resolution[0]} x {current_resolution[1]}"
+    if imgui.begin_combo("##project_generation_resolution", resolution_label):
+        for preset_width, preset_height in GENERATION_RESOLUTION_PRESETS:
+            preset = (preset_width, preset_height)
+            selected = preset == current_resolution
+            clicked, _ = imgui.selectable(f"{preset_width} x {preset_height}", selected)
+            if clicked:
+                state.set_generation_resolution(preset_width, preset_height)
+            if selected:
+                imgui.set_item_default_focus()
+        imgui.end_combo()
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(
+            "Scene images use matching 3:4 or 4:3 dimensions with a comparable pixel budget. "
+            "Character portrait references remain fixed at 128 x 128."
+        )
+
+    imgui.text("Sampler")
+    imgui.same_line()
+    imgui.set_next_item_width(160.0)
+    current_sampler = state.project.image_gen.sampler
+    sampler_labels = dict(GENERATION_SAMPLER_OPTIONS)
+    if imgui.begin_combo("##project_generation_sampler", sampler_labels.get(current_sampler, "RES multistep")):
+        for sampler_id, sampler_label in GENERATION_SAMPLER_OPTIONS:
+            selected = sampler_id == current_sampler
+            clicked, _ = imgui.selectable(sampler_label, selected)
+            if clicked:
+                state.set_generation_sampler(sampler_id)
+            if selected:
+                imgui.set_item_default_focus()
+        imgui.end_combo()
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(
+            "RES multistep reuses the previous denoiser prediction for a second-order update without an extra "
+            "model evaluation. Euler is retained for direct comparison."
+        )
+
+    imgui.spacing()
+    imgui.text("Illustration direction")
+    imgui.same_line()
+    imgui.text_disabled("optional, project-wide")
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(
+            "Guides the text model's emphasis when Parse writes scenes throughout this project. It does not go "
+            "directly to the image model or override the manuscript and Bible."
+        )
+    changed_directions, illustration_directions = imgui.input_text_multiline(
+        "##project_illustration_directions",
+        state.project.illustration_directions,
+        ImVec2(width, _multiline_editor_height(state.project.illustration_directions, 72.0)),
+    )
+    if changed_directions:
+        state.project.illustration_directions = illustration_directions
+    if imgui.is_item_deactivated_after_edit():
+        state.set_project_illustration_directions(state.project.illustration_directions)
+    imgui.text_disabled('Examples: "Focus on action" or "Focus on mood and setting."')
+    project_vignettes = [
+        vignette
+        for chapter in state.project.chapters
+        for vignette in chapter.vignettes
+    ] or list(state.project.vignettes)
+    project_directions = state.project.illustration_directions.strip()
+    if any(
+        not vignette.prompt_manual
+        and project_directions != vignette.last_applied_illustration_directions.strip()
+        for vignette in project_vignettes
+    ):
+        imgui.text_disabled("Run Parse to rewrite generated scene prompts with this direction.")
+    if any(vignette.prompt_manual for vignette in project_vignettes):
+        imgui.text_disabled("Manual positive prompts remain unchanged.")
+
+
 def _settings_panel(state: AppState) -> None:
     imgui.text("Settings")
     imgui.separator()
     imgui.text(f"Mode: {state.project.mode}")
     imgui.text(f"Backend: {state._load_backend_label()}")
     imgui.spacing()
-    imgui.text_disabled("Models")
+    imgui.text_disabled("Appearance")
+    imgui.text("Text size")
+    imgui.same_line()
+    text_scale_percent = int(round(state.ui_text_scale * 100.0))
+    imgui.set_next_item_width(max(120.0, imgui.get_content_region_avail().x - 68.0))
+    changed, text_scale_percent = imgui.slider_int(
+        "##ui_text_scale",
+        text_scale_percent,
+        85,
+        140,
+        "%d%%",
+    )
+    if changed:
+        state.set_ui_text_scale(text_scale_percent / 100.0, persist=False)
+    if imgui.is_item_deactivated_after_edit():
+        state.set_ui_text_scale(state.ui_text_scale, persist=True)
+    imgui.same_line()
+    if imgui.button("Reset##ui_text_scale_reset", ImVec2(58.0, 0.0)):
+        state.set_ui_text_scale(1.0, persist=True)
+    imgui.text_disabled("Applies immediately throughout the app and is saved for future projects.")
+    if state.ui_settings_error:
+        imgui.text_colored((0.85, 0.24, 0.18, 1.0), state.ui_settings_error[:160])
+    imgui.spacing()
     width = max(220.0, imgui.get_content_region_avail().x - 8.0)
-    _wrapped_panel("##models_used", _models_used_text(), ImVec2(width, 132), muted=False)
+    _project_generation_settings_panel(state, width)
+    imgui.spacing()
+    imgui.text_disabled("Models")
+    _wrapped_panel("##models_used", _models_used_text(), ImVec2(width, 152), muted=False)
     imgui.spacing()
     _model_settings_panel(state, width)
     imgui.spacing()
@@ -5413,7 +5770,7 @@ def _right_bible_panel(state: AppState, height: float) -> None:
     imgui.text("Bible")
     imgui.same_line()
     if imgui.button("Analyze", ImVec2(78, 26)):
-        state.analyze_bible(force=True)
+        state.analyze_bible_from_ui()
     _hint_marker("bible_analyze")
     if state.bible_status:
         imgui.text_disabled(state.bible_status)
@@ -5491,7 +5848,7 @@ def _workflow_bar(state: AppState, width: float) -> None:
         "Read the manuscript and populate setting, characters, and locations.",
         "Text parser LLM",
     ):
-        state.analyze_bible(force=True)
+        state.analyze_bible_from_ui()
     imgui.same_line()
     if _workflow_button(
         "Segment",
@@ -5696,9 +6053,9 @@ def _scene_blurb_display_text(state: AppState, current: VignetteView) -> str:
     progress = state.generation_progress_by_key.get(state._generation_key(state.selected_passage))
     if progress is None:
         return blurb
-    if progress.phase == "llm_blurb":
+    if progress.phase in {"llm_blurb", "llm_render"}:
         return "Writing scene blurb..."
-    if progress.phase in {"prompt_context", "llm_load"}:
+    if progress.phase in {"prompt_context", "llm_load", "llm_batch", "llm_plan", "llm_plan_done"}:
         return "Preparing scene blurb..."
     if progress.phase == "llm_blurb_done" and progress.detail.strip():
         return progress.detail.strip()
@@ -5858,8 +6215,9 @@ def _reparse_confirmation_modal(state: AppState) -> None:
         imgui.text("This chapter is already fully parsed.")
         imgui.separator()
         imgui.text_wrapped(
-            "Parse again and replace its LLM-authored scene blurbs and prompts? "
-            "Manual prompts and locked vignettes will be preserved."
+            "Parse again from the source and Bible, replacing its LLM-authored scene blurbs, prompts, and motion "
+            "directions? Existing generated text will not be reused as input. Manual prompts and locked vignettes "
+            "will be preserved."
         )
         imgui.spacing()
         if imgui.button("Reparse", ImVec2(110, 32)):
@@ -5952,7 +6310,7 @@ def _image_pane(state: AppState, size: ImVec2) -> None:
             state,
             "settings",
             "scene_blurb_options",
-            "Generation options",
+            "Scene details",
             selected=state.show_generation_options,
         ):
             state.show_generation_options = not state.show_generation_options
@@ -6075,7 +6433,7 @@ def _image_pane(state: AppState, size: ImVec2) -> None:
     if state.show_generation_options:
         imgui.spacing()
         _begin_auto_height_child("GenerationOptions", inner_w)
-        imgui.text("Generation options")
+        imgui.text("Scene details")
         imgui.separator()
         imgui.text("Seed")
         imgui.same_line()
@@ -6163,19 +6521,137 @@ def _image_pane(state: AppState, size: ImVec2) -> None:
 class NapkinArtRuntime:
     state: AppState | None = None
     launcher: LauncherState = field(default_factory=LauncherState)
+    startup_model_status: str = ""
+    startup_model_error: str = ""
+    startup_model_progress: ImageProgress | None = None
+    startup_progress_updated_at: float = 0.0
+    startup_project_folder: Path | None = None
+    startup_models_started: bool = False
+    startup_models_complete: bool = False
+    startup_project_handled: bool = False
+    startup_model_thread: threading.Thread | None = field(default=None, repr=False)
+    startup_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def _set_startup_model_progress(self, progress: ImageProgress) -> None:
+        with self.startup_lock:
+            self.startup_model_progress = progress
+            self.startup_progress_updated_at = time.monotonic()
+
+    @staticmethod
+    def _startup_stage_key(progress: ImageProgress | None) -> str:
+        if progress is None:
+            return "preparing"
+        if progress.current is not None and progress.total is not None and progress.current >= progress.total:
+            return "ready"
+        if progress.detail in STARTUP_STAGE_WINDOWS:
+            return progress.detail
+        label = progress.label.casefold()
+        if "connecting shared text" in label:
+            return "connecting_text"
+        if "loading combined qwen" in label:
+            return "combined_start"
+        if "ready" in label:
+            return "ready"
+        return "preparing"
+
+    def model_startup_fraction(self, now: float | None = None) -> float:
+        """Estimate monotonic startup progress from weighted model-load stages."""
+        with self.startup_lock:
+            progress = self.startup_model_progress
+            updated_at = self.startup_progress_updated_at
+            complete = self.startup_models_complete
+        if complete:
+            return 1.0
+        lower, upper, estimated_seconds = STARTUP_STAGE_WINDOWS[self._startup_stage_key(progress)]
+        elapsed = max(0.0, (time.monotonic() if now is None else now) - updated_at)
+        within_stage = min(0.90, (elapsed / max(0.1, estimated_seconds)) * 0.80)
+        return max(0.0, min(0.995, lower + (upper - lower) * within_stage))
+
+    def preload_configured_models(self, progress_callback=None) -> bool:
+        """Load the paired Qwen/FLUX pipeline before project work begins."""
+        try:
+            from pipeline.model_lifecycle import start_configured_models
+
+            if progress_callback is None:
+                loaded = start_configured_models()
+            else:
+                loaded = start_configured_models(progress_callback=progress_callback)
+        except Exception as exc:
+            self.startup_model_status = ""
+            self.startup_model_error = f"Could not preload the shared Qwen/FLUX pipeline: {exc}"
+            self.launcher.error = self.startup_model_error
+            return False
+        if loaded:
+            self.startup_model_status = "Shared Qwen and FLUX pipeline loaded and resident."
+            self.startup_model_error = ""
+            self.launcher.status = self.startup_model_status
+            self.launcher.error = ""
+        return loaded
+
+    def start_model_preload(self) -> None:
+        """Start model residency after the native window has rendered its first frame."""
+        with self.startup_lock:
+            if self.startup_models_started:
+                return
+            self.startup_models_started = True
+            self.startup_model_progress = ImageProgress(
+                "startup",
+                "Preparing combined model",
+                detail="The window will remain responsive while model weights are loaded.",
+            )
+            self.startup_progress_updated_at = time.monotonic()
+
+        def run_preload() -> None:
+            try:
+                self.preload_configured_models(progress_callback=self._set_startup_model_progress)
+            finally:
+                with self.startup_lock:
+                    self.startup_models_complete = True
+
+        thread = threading.Thread(target=run_preload, name="napkin-model-startup", daemon=True)
+        with self.startup_lock:
+            self.startup_model_thread = thread
+        thread.start()
+
+    def model_startup_snapshot(self) -> tuple[bool, bool, ImageProgress | None]:
+        with self.startup_lock:
+            return self.startup_models_started, self.startup_models_complete, self.startup_model_progress
+
+    def finish_model_startup(self) -> None:
+        """Open a command-line project on the UI thread once startup loading finishes."""
+        with self.startup_lock:
+            if not self.startup_models_complete or self.startup_project_handled:
+                return
+            self.startup_project_handled = True
+            project_folder = self.startup_project_folder
+        if project_folder is not None:
+            self.choose_folder(project_folder)
 
     def shutdown(self) -> None:
+        with self.startup_lock:
+            startup_thread = self.startup_model_thread
+        if startup_thread is not None and startup_thread.is_alive():
+            startup_thread.join()
         if self.state is not None:
-            self.state.shutdown()
+            self.state.close_project(wait_for_inference=True)
             self.state = None
+        from pipeline.model_lifecycle import shutdown_models
+
+        shutdown_models()
 
     def open_project(self, project_folder: Path) -> None:
         project_folder = Path(project_folder)
         if self.state is not None:
-            self.state.shutdown()
+            self.state.close_project(wait_for_inference=True)
             self.state = None
         project_view = load_project_view(project_folder, defer_missing_segmentation=True)
         self.state = AppState(project=project_view)
+        if self.startup_model_error:
+            self.state.model_error = self.startup_model_error
+            self.state.set_generation_error(self.startup_model_error)
+            self.state.status = "shared model preload failed"
+        elif self.startup_model_status:
+            self.state.model_status = self.startup_model_status
         add_recent_project(project_folder)
         self.launcher.refresh()
         self.launcher.pending_folder = None
@@ -6300,6 +6776,14 @@ def _handle_launcher_event(runtime: NapkinArtRuntime, event: LauncherEvent | Non
 def build_gui(runtime: NapkinArtRuntime) -> None:
     ensure_native_app_icon(APP_NAME)
     if runtime.state is not None:
+        imgui.get_io().font_global_scale = runtime.state.ui_text_scale
+    runtime.start_model_preload()
+    started, complete, _ = runtime.model_startup_snapshot()
+    if started and not complete:
+        build_model_startup_gui(runtime)
+        return
+    runtime.finish_model_startup()
+    if runtime.state is not None:
         build_project_gui(runtime.state)
         return
 
@@ -6320,10 +6804,62 @@ def build_gui(runtime: NapkinArtRuntime) -> None:
     imgui.end()
 
 
+def build_model_startup_gui(runtime: NapkinArtRuntime) -> None:
+    """Render a responsive, interaction-blocking screen during the one-time model load."""
+    io = imgui.get_io()
+    viewport = io.display_size
+    imgui.set_next_window_pos(ImVec2(0, 0))
+    imgui.set_next_window_size(viewport)
+    flags = (
+        imgui.WindowFlags_.no_decoration.value
+        | imgui.WindowFlags_.no_move.value
+        | imgui.WindowFlags_.no_resize.value
+        | imgui.WindowFlags_.no_saved_settings.value
+    )
+    imgui.begin("NapkinArtModelStartup", True, flags)
+    _, _, progress = runtime.model_startup_snapshot()
+    label = progress.label if progress is not None else "Preparing combined model"
+    detail = progress.detail if progress is not None else ""
+
+    available = imgui.get_content_region_avail()
+    card_width = min(620.0, max(320.0, available.x - 80.0))
+    imgui.dummy(ImVec2(1.0, max(80.0, available.y * 0.32)))
+    title = "Loading Napkin Art models"
+    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (available.x - imgui.calc_text_size(title).x) * 0.5))
+    imgui.text(title)
+    imgui.spacing()
+    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (available.x - imgui.calc_text_size(label).x) * 0.5))
+    imgui.text_disabled(label)
+    imgui.spacing()
+    spinner_radius = 13.0
+    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (available.x - spinner_radius * 2.0) * 0.5))
+    _draw_startup_spinner(spinner_radius)
+    imgui.spacing()
+    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (available.x - card_width) * 0.5))
+    fraction = runtime.model_startup_fraction()
+    imgui.progress_bar(fraction, ImVec2(card_width, 18.0), f"{int(fraction * 100):d}%")
+    if detail:
+        imgui.spacing()
+        imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (available.x - card_width) * 0.5))
+        imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + card_width)
+        imgui.text_disabled(detail)
+        imgui.pop_text_wrap_pos()
+    imgui.end()
+
+
+def _draw_startup_spinner(radius: float) -> None:
+    """Draw a rotating arc so activity remains obvious during long weighted stages."""
+    origin = imgui.get_cursor_screen_pos()
+    center = ImVec2(origin.x + radius, origin.y + radius)
+    angle = time.monotonic() * 5.0
+    draw_list = imgui.get_window_draw_list()
+    draw_list.path_arc_to(center, radius - 2.0, angle, angle + math.pi * 1.55, 28)
+    draw_list.path_stroke(imgui.get_color_u32(ImVec4(0.45, 0.76, 0.65, 1.0)), thickness=3.0)
+    imgui.dummy(ImVec2(radius * 2.0, radius * 2.0))
+
+
 def run(project_folder: Path | None = None) -> None:
-    runtime = NapkinArtRuntime()
-    if project_folder is not None:
-        runtime.choose_folder(project_folder)
+    runtime = NapkinArtRuntime(startup_project_folder=Path(project_folder) if project_folder is not None else None)
     try:
         runner_params = hello_imgui.RunnerParams()
         runner_params.callbacks.show_gui = lambda: build_gui(runtime)

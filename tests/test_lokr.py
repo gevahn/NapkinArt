@@ -3,7 +3,6 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -102,15 +101,16 @@ class LokrTests(unittest.TestCase):
             transformer = _FakeFlux2Transformer()
             x = torch.ones((1, 8), dtype=torch.float32)
 
-            with patch.dict("os.environ", {"NAPKIN_ART_LOKR_SCALE_MULTIPLIER": "1.0"}, clear=False):
-                metadata = apply_ai_toolkit_flux2_lokr(
-                    transformer,
-                    [{"id": "style", "display_name": "Style", "path": str(path), "weight": 0.5}],
-                )
+            metadata = apply_ai_toolkit_flux2_lokr(
+                transformer,
+                [{"id": "style", "display_name": "Style", "path": str(path), "weight": 0.5}],
+            )
             actual = transformer.single_transformer_blocks[0].attn.to_qkv_mlp_proj(x)
             expected = 0.5 * lokr_linear(x, w1, w2)
 
         self.assertEqual(metadata[0]["applied_modules"], 1)
+        self.assertEqual(metadata[0]["weight"], 0.5)
+        self.assertEqual(metadata[0]["effective_weight"], 0.5)
         self.assertTrue(torch.allclose(actual, expected))
 
     def test_apply_ai_toolkit_flux2_lokr_accepts_fp8_linear_placeholder_weight(self) -> None:
@@ -128,11 +128,10 @@ class LokrTests(unittest.TestCase):
             transformer = _FakeFP8Flux2Transformer()
             x = torch.ones((1, 8), dtype=torch.float32)
 
-            with patch.dict("os.environ", {"NAPKIN_ART_LOKR_SCALE_MULTIPLIER": "1.0"}, clear=False):
-                metadata = apply_ai_toolkit_flux2_lokr(
-                    transformer,
-                    [{"id": "style", "display_name": "Style", "path": str(path), "weight": 0.5}],
-                )
+            metadata = apply_ai_toolkit_flux2_lokr(
+                transformer,
+                [{"id": "style", "display_name": "Style", "path": str(path), "weight": 0.5}],
+            )
             actual = transformer.single_transformer_blocks[0].attn.to_qkv_mlp_proj(x)
             expected = 0.5 * lokr_linear(x, w1, w2)
 
@@ -154,11 +153,10 @@ class LokrTests(unittest.TestCase):
             transformer = _FakeFlux2Transformer()
             x = torch.ones((1, 4), dtype=torch.float32)
 
-            with patch.dict("os.environ", {"NAPKIN_ART_LOKR_SCALE_MULTIPLIER": "1.0"}, clear=False):
-                metadata = apply_ai_toolkit_flux2_lokr(
-                    transformer,
-                    [{"id": "style", "display_name": "Style", "path": str(path), "weight": 1.0}],
-                )
+            metadata = apply_ai_toolkit_flux2_lokr(
+                transformer,
+                [{"id": "style", "display_name": "Style", "path": str(path), "weight": 1.0}],
+            )
             q = lokr_linear(x, w1, w2[0:2])
             k = lokr_linear(x, w1, w2[2:4])
             v = lokr_linear(x, w1, w2[4:6])

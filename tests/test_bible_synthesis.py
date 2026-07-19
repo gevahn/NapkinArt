@@ -8,6 +8,7 @@ from pipeline.bible_synthesis import (
     MAX_SYNTHESIZED_LOCATIONS,
     analyze_bible,
     bible_from_payload,
+    merge_bible_evidence,
     merge_bible_supplement,
     representative_excerpts,
     synthesize_bible_with_llm,
@@ -87,6 +88,58 @@ class BibleSynthesisTests(unittest.TestCase):
         self.assertTrue(excerpts[0].startswith("word0 "))
         self.assertIn("word50", excerpts[1])
         self.assertTrue(excerpts[-1].endswith(" word99"))
+
+    def test_representative_excerpts_overlap_on_sentence_boundaries(self) -> None:
+        text = " ".join(
+            f"Sentence {index} keeps a complete narrative boundary."
+            for index in range(30)
+        )
+
+        excerpts = representative_excerpts(text, max_words=48, max_excerpts=6)
+
+        self.assertGreater(len(excerpts), 1)
+        self.assertTrue(all(excerpt.endswith(".") for excerpt in excerpts))
+        first_words = set(excerpts[0].split())
+        second_words = set(excerpts[1].split())
+        self.assertTrue(first_words.intersection(second_words))
+
+    def test_merge_bible_evidence_deduplicates_aliases_and_overlap(self) -> None:
+        evidence = merge_bible_evidence(
+            [
+                {
+                    "world": {"period": ["early nineteenth century"]},
+                    "characters": [
+                        {
+                            "id": "roy",
+                            "display_name": "Roy",
+                            "aliases": ["the foreman"],
+                            "hair": ["short black hair"],
+                            "facts": ["supervises the moving crew"],
+                        }
+                    ],
+                    "locations": [],
+                },
+                {
+                    "world": {"period": ["early nineteenth century"]},
+                    "characters": [
+                        {
+                            "id": "the_foreman",
+                            "display_name": "The Foreman",
+                            "aliases": ["Roy"],
+                            "facts": ["supervises the moving crew", "speaks to Tara"],
+                        }
+                    ],
+                    "locations": [],
+                },
+            ]
+        )
+
+        self.assertEqual(evidence["world"]["period"], ["early nineteenth century"])
+        self.assertEqual(len(evidence["characters"]), 1)
+        self.assertEqual(
+            evidence["characters"][0]["facts"],
+            ["supervises the moving crew", "speaks to Tara"],
+        )
 
     def test_bible_from_payload_skips_sentence_artifacts(self) -> None:
         bible = bible_from_payload(
@@ -270,6 +323,66 @@ class BibleSynthesisTests(unittest.TestCase):
         self.assertIn("color, length, texture, and style", llm.prompt)
         self.assertIn("Do not rely on stereotypes", llm.system_prompt)
         self.assertEqual(bible.characters["mara"].approximate_age, "late 30s")
+
+    def test_long_bible_synthesis_batches_evidence_then_reduces_once(self) -> None:
+        class BatchedBibleLLM:
+            supports_parallel_completions = True
+
+            def __init__(self) -> None:
+                self.batch_prompts: list[str] = []
+                self.final_prompts: list[str] = []
+
+            def complete_batch(
+                self,
+                prompts: list[str],
+                system_prompt: str = "",
+                max_tokens: int = 512,
+                temperature: float = 0.2,
+            ) -> list[str]:
+                self.batch_prompts = prompts
+                outputs = []
+                for index, _prompt in enumerate(prompts):
+                    fact = "crosses the winter harbor" if index == 0 else "returns to the harbor office"
+                    outputs.append(
+                        '{"world":{"period":["winter"]},"characters":['
+                        '{"id":"mara","display_name":"Mara","aliases":[],"facts":["'
+                        + fact
+                        + '"]}],"locations":[{"id":"harbor","display_name":"Harbor",'
+                        '"aliases":[],"physical":["stone quay"]}]}'
+                    )
+                return outputs
+
+            def complete(
+                self,
+                prompt: str,
+                system_prompt: str = "",
+                max_tokens: int = 512,
+                temperature: float = 0.2,
+            ) -> str:
+                self.final_prompts.append(prompt)
+                return (
+                    '{"world_setting":{"prose_card":"A winter harbor story.","period":"winter"},'
+                    '"characters":[{"id":"mara","display_name":"Mara","approximate_age":"late 30s",'
+                    '"race_or_ethnicity":"Black British","skin_tone":"deep brown",'
+                    '"hair":"black shoulder-length microbraids","eye_color":"dark brown",'
+                    '"facial_features":"oval face with high cheekbones"}],'
+                    '"locations":[{"id":"harbor","display_name":"Harbor","physical":"stone quay"}]}'
+                )
+
+        llm = BatchedBibleLLM()
+        manuscript = " ".join(
+            f"Mara crosses the winter harbor during passage {index}."
+            for index in range(320)
+        )
+        with patch("pipeline.bible_synthesis.cached_text_llm", return_value=llm):
+            bible = synthesize_bible_with_llm(manuscript)
+
+        self.assertGreater(len(llm.batch_prompts), 1)
+        self.assertEqual(len(llm.final_prompts), 1)
+        self.assertIn("crosses the winter harbor", llm.final_prompts[0])
+        self.assertIn("returns to the harbor office", llm.final_prompts[0])
+        self.assertIn("mara", bible.characters)
+        self.assertIn("harbor", bible.locations)
 
     def test_analyze_bible_disabled_does_not_run_heuristic_fallback(self) -> None:
         result = analyze_bible("Caroline Beaufort went to Lucerne.", use_llm=False)

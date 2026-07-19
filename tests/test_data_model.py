@@ -75,6 +75,8 @@ from models.config import (
     IMAGE_MODEL_PRESETS,
     IMAGE_QUALITY_PRESETS,
     LLM_MODEL_PRESETS,
+    SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+    SHARED_FLUX2_QWEN_LLM_BACKEND,
     GlobalConfig,
     ImageBackendConfig,
     LlmConfig,
@@ -84,6 +86,7 @@ from models.config import (
     get_image_model_preset,
     load_global_config,
     save_global_config,
+    uses_shared_flux2_qwen,
 )
 from pipeline.versions import current_image_path, replace_current_image
 
@@ -333,6 +336,7 @@ class DataModelTests(unittest.TestCase):
                     action="Standing in doorway",
                 ),
                 image_prompt="Victorian hall, Elena in doorway",
+                last_applied_illustration_directions="Focus on action.",
                 animation_prompt="Locked camera; Elena breathes faintly as window light shifts across the wall.",
                 negative_prompt="text, watermark",
                 last_generated_prompt="Victorian hall, Elena in doorway",
@@ -361,6 +365,7 @@ class DataModelTests(unittest.TestCase):
             self.assertEqual(loaded[0].lora_suggestions[0].suggested_tags, ["hands"])
             self.assertEqual(loaded[0].last_generated_prompt, "Victorian hall, Elena in doorway")
             self.assertEqual(loaded[0].last_generated_negative_prompt, "text, watermark")
+            self.assertEqual(loaded[0].last_applied_illustration_directions, "Focus on action.")
             self.assertEqual(
                 loaded[0].animation_prompt,
                 "Locked camera; Elena breathes faintly as window light shifts across the wall.",
@@ -474,6 +479,8 @@ class DataModelTests(unittest.TestCase):
 
     def test_lora_backend_family_includes_all_flux2_backends(self) -> None:
         self.assertEqual(backend_lora_family("flux2_klein_local"), "flux2_klein")
+        self.assertEqual(backend_lora_family("flux2_klein_base_local"), "flux2_klein")
+        self.assertEqual(backend_lora_family(SHARED_FLUX2_QWEN_IMAGE_BACKEND), "flux2_klein")
         self.assertEqual(backend_lora_family("flux2_klein_layerwise_fp8_local"), "flux2_klein")
         self.assertEqual(backend_lora_family("flux2_klein_fp8_local"), "flux2_klein")
         self.assertEqual(backend_lora_family("flux2_klein_kv_fp8_local"), "flux2_klein")
@@ -824,6 +831,7 @@ class DataModelTests(unittest.TestCase):
                 default_config = load_global_config()
                 self.assertEqual(default_config.llm.backend, "llama_cpp")
                 self.assertEqual(default_config.llm.n_ctx, 32768)
+                self.assertEqual(default_config.ui.text_scale, 1.0)
 
                 config = GlobalConfig(
                     llm=LlmConfig(
@@ -840,6 +848,7 @@ class DataModelTests(unittest.TestCase):
                         api_key="sk-test",
                     ),
                 )
+                config.ui.text_scale = 1.25
                 save_global_config(config)
                 loaded = load_global_config()
 
@@ -848,6 +857,7 @@ class DataModelTests(unittest.TestCase):
                 self.assertEqual(loaded.image_backend.type, "api")
                 self.assertEqual(loaded.image_backend.transformer_path, "C:/models/flux-transformer-qint8")
                 self.assertEqual(loaded.image_backend.endpoint_url, "https://api.example.test")
+                self.assertEqual(loaded.ui.text_scale, 1.25)
             finally:
                 if old_home is None:
                     os.environ.pop("NAPKIN_ART_HOME", None)
@@ -865,6 +875,39 @@ class DataModelTests(unittest.TestCase):
 
         self.assertEqual(find_llm_preset(llm_config), llm_preset)
         self.assertEqual(find_image_model_preset(image_config), image_preset)
+
+    def test_high_quality_uses_undistilled_flux2_base_for_loras(self) -> None:
+        high = next(preset for preset in IMAGE_QUALITY_PRESETS if preset.key == "high")
+        image_preset = get_image_model_preset(high.model_preset_key)
+
+        self.assertIsNotNone(image_preset)
+        self.assertEqual(image_preset.key, "flux2-klein-base-9b")
+        self.assertEqual(image_preset.backend_type, "flux2_klein_base_local")
+        self.assertIn("flux2-klein-base-9b", image_preset.model_path)
+        self.assertIn("flux2-klein-9b", image_preset.transformer_path)
+
+    def test_shared_qwen_experiment_presets_pair_the_same_component_folder(self) -> None:
+        llm_preset = next(preset for preset in LLM_MODEL_PRESETS if preset.key == "flux2-qwen3-8b-shared")
+        image_preset = next(
+            preset for preset in IMAGE_MODEL_PRESETS if preset.key == "flux2-klein-base-9b-shared-qwen"
+        )
+
+        self.assertEqual(llm_preset.backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
+        self.assertEqual(image_preset.backend_type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
+        self.assertIn("base-9b-fp8", image_preset.model_path)
+        self.assertTrue(uses_shared_flux2_qwen(llm_preset.to_config(), image_preset.to_config()))
+
+    def test_shared_qwen_pair_rejects_different_component_paths(self) -> None:
+        self.assertFalse(
+            uses_shared_flux2_qwen(
+                LlmConfig(backend=SHARED_FLUX2_QWEN_LLM_BACKEND, model_path="qwen-a"),
+                ImageBackendConfig(
+                    type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+                    model_path="base",
+                    transformer_path="qwen-b",
+                ),
+            )
+        )
 
     def test_illustrious_sdxl_preset_matches_config(self) -> None:
         image_preset = next(preset for preset in IMAGE_MODEL_PRESETS if preset.key == "illustrious-xl-v2")
@@ -909,6 +952,7 @@ class DataModelTests(unittest.TestCase):
         self.assertEqual(project.mode, "illustrate")
         self.assertTrue(project.image_gen.suppress_explicit)
         self.assertEqual(project.image_gen.resolution, (512, 512))
+        self.assertEqual(project.illustration_directions, "")
         self.assertEqual(project.style.negative_base, GENERIC_NEGATIVE_PROMPT)
         self.assertIn("bad hands", project.style.negative_base)
 
@@ -920,6 +964,30 @@ class DataModelTests(unittest.TestCase):
         vignette = Vignette.from_dict({"id": "v1", "chapter": 1, "index": 1})
         self.assertEqual(vignette.status, VignetteStatus.PENDING)
         self.assertEqual(vignette.next_version, 1)
+
+    def test_project_migrates_legacy_chapter_illustration_directions(self) -> None:
+        project = Project.from_dict(
+            {
+                "project_name": "Legacy directions",
+                "chapter_map": [
+                    {
+                        "chapter": 1,
+                        "title": "Chapter 1",
+                        "folder": "ch01",
+                        "illustration_directions": "Focus on quiet environmental storytelling.",
+                    }
+                ],
+            }
+        )
+
+        self.assertEqual(
+            project.illustration_directions,
+            "Focus on quiet environmental storytelling.",
+        )
+        self.assertEqual(
+            project.to_dict()["illustration_directions"],
+            "Focus on quiet environmental storytelling.",
+        )
 
     def test_frankenstein_fixture_and_sample_project_load(self) -> None:
         fixture_path = ROOT / "tests" / "fixtures" / "frankenstein_ch1.txt"

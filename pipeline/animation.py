@@ -168,8 +168,8 @@ def _default_frame_generator(
     reference_image_labels: list[str],
     progress_callback: ProgressCallback | None,
 ) -> Path:
-    from models.config import load_global_config
     from pipeline.generation import FLUX_REFERENCE_BACKEND_TYPES, generate_preview_to_file
+    from pipeline.model_lifecycle import runtime_config as load_global_config
 
     config = load_global_config()
     if config.image_backend.type not in FLUX_REFERENCE_BACKEND_TYPES:

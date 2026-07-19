@@ -7,6 +7,16 @@ from pathlib import Path
 from typing import Any
 
 
+SHARED_FLUX2_QWEN_LLM_BACKEND = "flux2_qwen_shared"
+SHARED_FLUX2_QWEN_IMAGE_BACKEND = "flux2_klein_base_shared_qwen_local"
+MIN_UI_TEXT_SCALE = 0.85
+MAX_UI_TEXT_SCALE = 1.40
+
+
+def clamp_ui_text_scale(value: float) -> float:
+    return max(MIN_UI_TEXT_SCALE, min(MAX_UI_TEXT_SCALE, float(value)))
+
+
 def napkin_art_home() -> Path:
     return Path(os.environ.get("NAPKIN_ART_HOME", Path.home() / ".napkin-art")).expanduser()
 
@@ -89,6 +99,19 @@ class ImageBackendConfig:
         return {key: value for key, value in payload.items() if value is not None}
 
 
+@dataclass
+class UiConfig:
+    text_scale: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "UiConfig":
+        data = data or {}
+        return cls(text_scale=clamp_ui_text_scale(float(data.get("text_scale", 1.0))))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"text_scale": clamp_ui_text_scale(self.text_scale)}
+
+
 @dataclass(frozen=True)
 class ImageModelPreset:
     key: str
@@ -114,6 +137,14 @@ class ImageQualityPreset:
 
 
 LLM_MODEL_PRESETS: tuple[LlmModelPreset, ...] = (
+    LlmModelPreset(
+        key="flux2-qwen3-8b-shared",
+        label="FLUX.2 Qwen3 8B native FP8 shared (experimental)",
+        backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+        model_path="~/.napkin-art/models/flux2-klein-9b",
+        n_ctx=8192,
+        n_gpu_layers=-1,
+    ),
     LlmModelPreset(
         key="qwen2.5-0.5b-q2",
         label="Qwen 2.5 0.5B GGUF Q2",
@@ -214,6 +245,20 @@ IMAGE_MODEL_PRESETS: tuple[ImageModelPreset, ...] = (
         model_path="~/.napkin-art/models/flux2-klein-9b",
     ),
     ImageModelPreset(
+        key="flux2-klein-base-9b",
+        label="FLUX.2 Klein Base 9B (LoRA)",
+        backend_type="flux2_klein_base_local",
+        model_path="~/.napkin-art/models/flux2-klein-base-9b",
+        transformer_path="~/.napkin-art/models/flux2-klein-9b",
+    ),
+    ImageModelPreset(
+        key="flux2-klein-base-9b-shared-qwen",
+        label="FLUX.2 Klein Base 9B FP8 + shared Qwen native FP8 (experimental)",
+        backend_type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
+        model_path="~/.napkin-art/models/flux2-klein-base-9b-fp8",
+        transformer_path="~/.napkin-art/models/flux2-klein-9b",
+    ),
+    ImageModelPreset(
         key="flux2-klein-4b-int8",
         label="FLUX.2 Klein 4B int8 all components",
         backend_type="flux2_klein_4b_int8_local",
@@ -257,8 +302,8 @@ IMAGE_QUALITY_PRESETS: tuple[ImageQualityPreset, ...] = (
     ImageQualityPreset(
         key="high",
         label="High",
-        model_preset_key="flux2-klein-layerwise-fp8",
-        description="Larger 9B FP8 previews when quality matters more than latency.",
+        model_preset_key="flux2-klein-base-9b",
+        description="Undistilled 9B Base with CFG and configurable steps, intended for LoRA fidelity.",
     ),
 )
 
@@ -267,6 +312,16 @@ def _normalized_path(value: str | None) -> str:
     if not value:
         return ""
     return str(Path(value).expanduser()).casefold()
+
+
+def uses_shared_flux2_qwen(llm: LlmConfig, image_backend: ImageBackendConfig) -> bool:
+    """Return whether both configs intentionally share one FLUX.2 Qwen runtime."""
+    return (
+        llm.backend == SHARED_FLUX2_QWEN_LLM_BACKEND
+        and image_backend.type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
+        and bool(llm.model_path)
+        and _normalized_path(llm.model_path) == _normalized_path(image_backend.transformer_path)
+    )
 
 
 def get_image_model_preset(key: str) -> ImageModelPreset | None:
@@ -323,6 +378,7 @@ def find_image_quality_preset(config: ImageBackendConfig) -> ImageQualityPreset 
 class GlobalConfig:
     llm: LlmConfig = field(default_factory=LlmConfig)
     image_backend: ImageBackendConfig = field(default_factory=ImageBackendConfig)
+    ui: UiConfig = field(default_factory=UiConfig)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "GlobalConfig":
@@ -330,12 +386,14 @@ class GlobalConfig:
         return cls(
             llm=LlmConfig.from_dict(data.get("llm")),
             image_backend=ImageBackendConfig.from_dict(data.get("image_backend")),
+            ui=UiConfig.from_dict(data.get("ui")),
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "llm": self.llm.to_dict(),
             "image_backend": self.image_backend.to_dict(),
+            "ui": self.ui.to_dict(),
         }
 
 
