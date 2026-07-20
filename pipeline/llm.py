@@ -57,6 +57,20 @@ class LLM:
 
         return qwen_cudagraph_enabled()
 
+    def token_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Tokenize without inference and return source character spans."""
+        if not self.is_loaded or self._tokenizer is None:
+            raise RuntimeError("The text tokenizer is not resident.")
+        backend = getattr(self._tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            raise RuntimeError("The configured tokenizer does not expose source offsets.")
+        encoding = backend.encode(str(text), add_special_tokens=False)
+        return [
+            (int(start), int(end))
+            for start, end in encoding.offsets
+            if int(end) > int(start)
+        ]
+
     def _uses_qwen3_thinking_controls(self) -> bool:
         return self.config.backend == SHARED_FLUX2_QWEN_LLM_BACKEND or "qwen3" in Path(
             self.config.model_path
@@ -374,6 +388,42 @@ class LLM:
                 thinking=thinking,
                 progress_callback=progress_callback,
             )
+        parallel_limit = 4 if int(self.config.n_ctx) < 6144 else 8
+        if len(prompts) > parallel_limit:
+            outputs: list[str] = []
+            total_input_tokens = 0
+            total_generated_tokens = 0
+            completed_budget = 0
+            total_budget = max(1, int(max_tokens)) * len(prompts)
+            started_at = time.monotonic()
+            for offset in range(0, len(prompts), parallel_limit):
+                chunk = prompts[offset : offset + parallel_limit]
+
+                def chunk_progress(current: int, _total: int, *, budget_offset: int = completed_budget) -> None:
+                    _emit_completion_progress(progress_callback, budget_offset + current, total_budget)
+
+                outputs.extend(
+                    self.complete_batch(
+                        chunk,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        thinking=thinking,
+                        progress_callback=chunk_progress,
+                    )
+                )
+                if self.last_completion_stats is not None:
+                    total_input_tokens += self.last_completion_stats.input_tokens
+                    total_generated_tokens += self.last_completion_stats.generated_tokens
+                completed_budget += max(1, int(max_tokens)) * len(chunk)
+            self.last_completion_stats = CompletionStats(
+                input_tokens=total_input_tokens,
+                generated_tokens=total_generated_tokens,
+                max_tokens=total_budget,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+            _emit_completion_progress(progress_callback, total_generated_tokens, total_budget)
+            return outputs
         if self.config.backend != SHARED_FLUX2_QWEN_LLM_BACKEND:
             return self._complete_batch_sequentially(
                 prompts,

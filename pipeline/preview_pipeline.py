@@ -168,23 +168,21 @@ Do not modernize the scene unless the bible or passage explicitly says it is mod
 Do not quote the passage. Do not write comma-separated tags. Do not mention prompts, models, manuscripts, or image generation."""
 
 
-PROMPT_SYSTEM = """You turn literary prose into rich FLUX illustration prompts and restrained animation directions.
-Describe one active illustrated moment as a cohesive natural-language paragraph of roughly 100 to 180 words, not a tag list.
+PROMPT_SYSTEM = """You turn literary prose into concise FLUX illustration prompts and restrained animation directions.
+Describe one active illustrated moment as a cohesive natural-language paragraph of roughly 120 words, not a tag list. Stay under 150 words even when multiple interacting subjects make the spatial relationships complex.
 When optional illustration directions are provided, use them only to choose emphasis, framing, action, and visible mood. They do not override the passage or illustration bible and must not be repeated as instructions in the output.
-Open by naming who or what is visible, what they are actively doing, and the camera framing.
+Open with the main subject and action. Put the most important facts first, followed by essential spatial context, camera, and light.
 Choose either a portrait-oriented 3:4 canvas or a landscape-oriented 4:3 canvas for the scene, and state that exact orientation in the first sentence.
 Use portrait for vertical posture, isolation, height, or narrow spaces; use landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships. Choose from scene content, not by alternating mechanically.
-Treat the camera as a physical observer. State its side of the action, height, angle, and shot distance, then block each subject at a concrete left/center/right and foreground/midground/background position.
-Do not default to centered, eye-level, straight-on characters. Prefer a motivated three-quarter, profile, over-the-shoulder, high, low, or foreground-framed viewpoint that makes the action and important hand contact readable. Use frontal symmetry only when the scene specifically benefits from formality or confrontation.
+Use one motivated camera angle and shot distance. Add left/right or foreground/background blocking only where it clarifies an important relationship or action.
 Use the scene blurb as the primary visual plan when it is provided.
 Use the illustration bible to choose concrete geography, clothing, architecture, props, character appearance, social role, and entity details.
+Treat every named Bible character as one canonical subject. Always use that character's display name in the prompt. A generic role or description such as "the woman" describes that named character and must not introduce or restate a second person.
 Do not restate the project art style, global palette, visual tone, or period label; a deterministic combiner applies that project contract later.
 Do not modernize clothing, architecture, or objects unless the bible or passage explicitly says it is modern.
-Describe paper, signs, labels, and lettering as plain, blank, decorative, or unreadable rather than asking FLUX to suppress text.
 Do not copy phrases from the passage.
-Specify spatial relationships explicitly. For every visible person, state pose and orientation, where the left and right hands or arms are placed when visible, gaze direction, expression, interaction with people or props, and position relative to the camera. Locate important foreground and background elements relative to the subjects.
-Express every visual safeguard as the result FLUX should draw. State the exact person count, keep each person a distinct complete body, assign every limb to its owner, use natural joint angles and weight-bearing contact, and make each visible hand clearly meet its intended person, prop, wall, floor, or support. Never describe a malformed alternative or use negative-prompt language.
-Prefer concrete visible character traits over generic nouns: age, role, clothing, body language, posture, expression, hand action, gaze, prop use, foreground/background staging, architecture, local color, and motivated light.
+For an important physical interaction, state only the pose, body relationship, and visible hand or support contact needed to make the action unambiguous. Do not inventory hidden limbs or append generic anatomy safeguards. State an exact person count only when it resolves genuine ambiguity.
+Prefer a few concrete visible traits over exhaustive inventories. Include only details that materially identify the subject, action, setting, composition, or mood.
 Also write an animation_prompt for a four-second low-amplitude loop made from a few FLUX reference edits and optical-flow interpolation. It must describe only two or three coherent motion channels, their screen direction and small peak amplitude, and any local light change that should already be present in the first generated keyframe. Keep identity, camera, composition, hands, props, garment design, palette, and global exposure fixed unless the scene explicitly calls for one of them to move. Do not restate detailed clothing appearance. For breathing, keep the head and hands fixed, use a small chest rise, and allow lips to become only slightly parted at the peak.
 Vary the wording and state each visual fact once. Return exactly one JSON object with string fields positive_prompt and animation_prompt, and no prose outside it."""
 
@@ -212,23 +210,25 @@ The animation_motion field must propose a restrained four-second loop using only
 Describe only one illustratable instant. Do not write the final blurb or image prompt; do not write the final animation prompt either."""
 
 
-SCENE_RENDER_SYSTEM = """You render structured visual plans into literary illustration text.
+SCENE_RENDER_SYSTEM = """You render structured visual plans into concise literary illustration text.
 Return exactly one JSON object and no prose outside it.
-For each plan, produce a one- or two-sentence blurb, one cohesive 100-180 word natural-language FLUX prompt, and one concise animation_prompt for a four-second low-amplitude loop.
-The first prompt sentence must name the subject, visible action, camera angle and framing, exact setting/location, and the plan's exact portrait-oriented 3:4 or landscape-oriented 4:3 canvas. Subsequent sentences block bodies left-to-right and through foreground/midground/background, then place left and right hands, gaze, props, clothing, local color, and motivated light.
-Use every non-empty scene field as evidence. Transform period_clothing into concrete visible clothing, architecture, and props instead of restating its period label. Setting, location, and scene-specific Bible details are mandatory and must not be dropped when action is long.
+For each plan, produce a one- or two-sentence blurb, one cohesive roughly 120-word natural-language FLUX prompt, and one concise animation_prompt for a four-second low-amplitude loop. Stay under 150 prompt words even for a complex multi-subject interaction.
+Put the subject and action first. Select only the outcome-critical plan fields; do not turn the plan into a checklist. Include camera, blocking, hands, or props only where they define the image.
+Treat every named Bible character as one canonical subject and use the display name consistently. Never restate the same person as a separate generic man, woman, or figure.
+Transform relevant period_clothing into concrete visible details instead of restating its period label.
 Do not state the project art style, global palette, visual tone, or period label; a deterministic combiner applies that project contract later.
 State each fact once. Never invent a contradiction to the plan or Bible continuity.
-Fold physical constraints into affirmative natural prose. State the exact correct pose, person count, limb ownership, joint position, weight-bearing support, and intended contact; never describe malformed alternatives and never produce a negative prompt.
+Fold only scene-critical physical constraints into affirmative natural prose; never append generic anatomy safeguards or produce a negative prompt.
 The animation_prompt must turn animation_motion into self-contained visible direction for a few reference-edited keyframes: name only two or three coherent moving details, their exact screen direction, and restrained peak amplitude. Lock identity, camera, composition, hands, props, garment design, palette, and global exposure unless explicitly moved. Do not repeat detailed clothing appearance. If local light shifts, establish its base condition from the first generated keyframe. For breathing, keep head and hands fixed, use a small chest rise, and make lips only slightly parted at peak."""
 
 
 BATCH_SCENE_TEXT_SYSTEM = """You turn manuscript scenes into concise literary illustration text.
 Silently analyze each scene into one illustratable instant, then return only the finished JSON; never emit the analysis or a field-by-field plan.
-For every input scene, return its exact integer index, an aspect_ratio of exactly portrait or landscape, a one- or two-sentence blurb, one cohesive 90-140 word natural-language FLUX positive_prompt, and a concise animation_prompt.
+For every input scene, return its exact integer index, an aspect_ratio of exactly portrait or landscape, a one- or two-sentence blurb, one cohesive roughly 120-word natural-language FLUX positive_prompt, and a concise animation_prompt. Stay under 150 prompt words even for complex multi-subject interactions.
 Choose portrait for height, isolation, vertical posture, or narrow spaces; choose landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships.
-The positive prompt's first sentence must name the visible subjects and action, camera side, height, angle and shot distance, exact setting or location, and the matching portrait-oriented 3:4 or landscape-oriented 4:3 canvas. Then give concrete left/center/right and foreground/midground/background blocking, pose, visible left- and right-hand contact, gaze, expression, props, clothing, local color, motivated light, and affirmative anatomy and contact constraints.
-Use source and Bible continuity as evidence, but do not quote the source. Optional illustration directions control emphasis only and never override story facts. Do not state project art style, global palette, visual tone, or a bare period label; a deterministic combiner adds that contract later. State each visible fact once.
+Put the visible subject and action first, then include only essential setting, spatial relationship, camera, and light. Add a hand, support, count, or blocking detail only when it is necessary to define the action or distinguish interacting subjects. Never append generic anatomy safeguards.
+Treat every named Bible character as one canonical subject and always use the display name. A generic role description such as "the woman" is an alias for that named character, not another person, and must not be repeated as a separate subject.
+Use source and Bible continuity as evidence, but do not quote the source. Optional illustration directions control emphasis only and never override story facts. Do not state project art style, global palette, visual tone, or a bare period label; a deterministic combiner adds that contract later. Select only outcome-critical details and state each visible fact once.
 The animation_prompt describes only two or three coherent low-amplitude motion channels for a four-second loop, with screen direction and restrained peak amplitude. Keep identity, camera, composition, hands, props, garments, palette, and global exposure fixed unless explicitly moved.
 Return exactly one JSON object with a scenes array and no prose outside it."""
 
@@ -297,6 +297,29 @@ def _clean_context_text(value: str, max_words: int = 40) -> str:
     return value
 
 
+def _clean_context_sentence(value: str, max_words: int = 40) -> str:
+    """Keep one complete prose thought instead of cutting context in mid-sentence."""
+    cleaned = " ".join(str(value or "").strip().split())
+    if not cleaned:
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip().rstrip(".!?")
+    words = sentence.split()
+    if len(words) <= max_words:
+        return sentence
+    clauses = [part.strip(" ,;:") for part in re.findall(r"[^,;:]+(?:[,;:]|$)", sentence) if part.strip(" ,;:")]
+    kept: list[str] = []
+    word_count = 0
+    for clause in clauses:
+        clause_words = clause.split()
+        if word_count + len(clause_words) > max_words:
+            break
+        kept.append(clause)
+        word_count += len(clause_words)
+    if kept:
+        return ", ".join(kept)
+    return " ".join(words[:max_words]).rstrip(" ,;:")
+
+
 def _matchable_text(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(value or "").lower()))
 
@@ -361,18 +384,18 @@ def bible_context_for_scene(
     world = bible.world_setting
     lines: list[str] = []
     world_parts = [
-        _clean_context_text(world.prose_card, 42),
-        f"geography: {_clean_context_text(world.geography, 28)}" if world.geography else "",
+        _clean_context_sentence(world.prose_card, 42),
+        f"geography: {_clean_context_sentence(world.geography, 28)}" if world.geography else "",
     ]
     if include_project_contract:
         world_parts.extend(
             [
-                f"period: {_clean_context_text(world.period, 18)}" if world.period else "",
-                f"visual tone: {_clean_context_text(world.visual_tone, 20)}" if world.visual_tone else "",
-                f"art style: {_clean_context_text(getattr(world, 'art_style', ''), 20)}"
+                f"period: {_clean_context_sentence(world.period, 24)}" if world.period else "",
+                f"visual tone: {_clean_context_sentence(world.visual_tone, 20)}" if world.visual_tone else "",
+                f"art style: {_clean_context_sentence(getattr(world, 'art_style', ''), 20)}"
                 if getattr(world, "art_style", "")
                 else "",
-                f"palette: {_clean_context_text(world.palette, 20)}" if world.palette else "",
+                f"palette: {_clean_context_sentence(world.palette, 24)}" if world.palette else "",
             ]
         )
     world_line = "; ".join(part for part in world_parts if part)
@@ -386,19 +409,22 @@ def bible_context_for_scene(
             parts = [
                 location.display_name,
                 location.type,
-                _clean_context_text(location.physical, 24),
+                _clean_context_sentence(location.physical, 28),
                 _clean_context_text(location.prompt_tokens, 18),
             ]
             lines.append("- " + "; ".join(part for part in parts if part))
 
     characters = _matching_characters(bible, passage, entity_ids)
     if characters:
-        lines.append("Relevant characters:")
+        lines.append(
+            "Canonical visible characters (each line is one subject; generic role words describe that same subject):"
+        )
         for character in characters:
             parts = [
-                character.display_name,
-                _clean_context_text(character.blurb, 26),
-                _clean_context_text(character.appearance_prompt(), 52),
+                f"{character.display_name} (canonical name)",
+                f"appearance: {_clean_context_text(character.appearance_prompt(), 34)}"
+                if character.appearance_prompt()
+                else "",
             ]
             lines.append("- " + "; ".join(part for part in parts if part))
 
@@ -434,7 +460,9 @@ def bible_prompt_terms(bible: Bible | None, passage: str, entity_ids: list[str] 
     return normalize_image_prompt(", ".join(terms), max_phrases=14, max_words=120)
 
 
-FINAL_PROMPT_MAX_WORDS = 300
+SCENE_PROMPT_MAX_WORDS = 200
+STYLE_CONTRACT_MAX_WORDS = 80
+FINAL_PROMPT_MAX_WORDS = 200
 
 
 def style_anchor_terms(bible: Bible | None) -> str:
@@ -442,32 +470,11 @@ def style_anchor_terms(bible: Bible | None) -> str:
     return style_contract_prose(bible)
 
 
-def _tag_list_to_prose(prompt: str) -> str:
-    clauses = [part.strip(" .;:") for part in prompt.split(",") if part.strip(" .;:")]
-    if len(clauses) < 4:
-        return prompt
-    sentences = [f"Show {clauses[0]}."]
-    for index in range(1, len(clauses), 3):
-        group = clauses[index : index + 3]
-        if len(group) == 1:
-            detail = group[0]
-        elif len(group) == 2:
-            detail = f"{group[0]} and {group[1]}"
-        else:
-            detail = f"{group[0]}, {group[1]}, and {group[2]}"
-        sentences.append(f"Also show {detail}.")
-    return " ".join(sentences)
-
-
 def normalize_flux_prompt_prose(prompt: str, max_words: int = FINAL_PROMPT_MAX_WORDS) -> str:
-    """Clean and bound a FLUX prompt without turning grammatical prose into tags."""
+    """Clean and bound a FLUX prompt without inventing relationships between comma clauses."""
     cleaned = " ".join(str(prompt or "").strip().strip("\"'`").split())
     if not cleaned:
         return ""
-    sentence_count = len([part for part in re.split(r"[.!?]+", cleaned) if part.strip()])
-    comma_clauses = len([part for part in cleaned.split(",") if part.strip()])
-    if sentence_count <= 1 and comma_clauses >= 4:
-        cleaned = _tag_list_to_prose(cleaned)
 
     sentences = [part.strip() for part in re.findall(r"[^.!?]+[.!?]?", cleaned) if part.strip()]
     kept: list[str] = []
@@ -481,8 +488,10 @@ def normalize_flux_prompt_prose(prompt: str, max_words: int = FINAL_PROMPT_MAX_W
         sentence_words = sentence.split()
         if word_count + len(sentence_words) > max_words:
             remaining = max_words - word_count
-            if remaining > 0:
-                kept.append(" ".join(sentence_words[:remaining]).rstrip(" ,;:") + ".")
+            if remaining > 0 and not kept:
+                bounded = _clean_context_sentence(sentence, remaining)
+                if bounded:
+                    kept.append(bounded.rstrip(" ,;:") + ".")
             break
         kept.append(sentence if sentence[-1:] in ".!?" else sentence + ".")
         word_count += len(sentence_words)
@@ -490,10 +499,10 @@ def normalize_flux_prompt_prose(prompt: str, max_words: int = FINAL_PROMPT_MAX_W
 
 
 def style_contract_prose(bible: Bible | None) -> str:
-    style = _clean_context_text(getattr(bible.world_setting, "art_style", ""), 22) if bible else ""
-    tone = _clean_context_text(bible.world_setting.visual_tone, 22) if bible else ""
-    palette = _clean_context_text(bible.world_setting.palette, 22) if bible else ""
-    period = _clean_context_text(bible.world_setting.period, 22) if bible else ""
+    style = _clean_context_sentence(getattr(bible.world_setting, "art_style", ""), 24) if bible else ""
+    tone = _clean_context_sentence(bible.world_setting.visual_tone, 20) if bible else ""
+    palette = _clean_context_sentence(bible.world_setting.palette, 24) if bible else ""
+    period = _clean_context_sentence(bible.world_setting.period, 24) if bible else ""
     style = style or "a source-grounded book-illustration treatment"
     seen_words = set(re.findall(r"[a-z0-9]+", style.lower()))
 
@@ -509,14 +518,16 @@ def style_contract_prose(bible: Bible | None) -> str:
 
     tone = unique_terms(tone)
     palette = unique_terms(palette)
-    clauses = [f"Render the scene using {style}"]
+    sentences = [f"Render in {style[0].lower() + style[1:] if style else style}."]
     if tone:
-        clauses.append(f"with a {tone} visual tone")
+        sentences.append(f"Keep the visual tone {tone[0].lower() + tone[1:]}.")
     if palette:
-        clauses.append(f"using a palette of {palette}")
+        sentences.append(f"Use {palette[0].lower() + palette[1:]} as the palette.")
     if period:
-        clauses.append(f"while keeping clothing, props, and architecture faithful to {period}")
-    return ", ".join(clauses).rstrip(" ,;:") + "."
+        sentences.append(
+            f"Keep visible period details faithful to {period[0].lower() + period[1:]}."
+        )
+    return normalize_flux_prompt_prose(" ".join(sentences), max_words=STYLE_CONTRACT_MAX_WORDS)
 
 
 def scene_continuity_prose(
@@ -524,6 +535,7 @@ def scene_continuity_prose(
     passage: str,
     entity_ids: list[str] | None = None,
     lora_trigger_terms: list[str] | None = None,
+    scene_prompt: str = "",
 ) -> str:
     sentences: list[str] = []
     if bible is not None:
@@ -531,17 +543,25 @@ def scene_continuity_prose(
         locations = _matching_locations(bible, passage, entity_ids)
         if locations:
             location = locations[0]
-            physical = _clean_context_text(location.physical or location.prompt_tokens, 36)
+            physical = _clean_context_sentence(location.physical or location.prompt_tokens, 30)
             if physical:
                 sentences.append(f"The setting is {location.display_name}, shown as {physical}.")
             else:
                 sentences.append(f"The setting is {location.display_name}.")
         elif world.geography:
-            sentences.append(f"The broader geography is {_clean_context_text(world.geography, 28)}.")
-        for character in _matching_characters(bible, passage, entity_ids):
-            appearance = _clean_context_text(character.appearance_prompt(), 42)
+            sentences.append(f"The broader geography is {_clean_context_sentence(world.geography, 30)}.")
+        characters = _matching_characters(bible, passage, entity_ids)
+        normalized_scene = f" {_matchable_text(scene_prompt)} "
+        for character in characters:
+            appearance = _clean_context_text(character.appearance_prompt(), 22)
             if appearance:
-                sentences.append(f"{character.display_name} retains {appearance}.")
+                normalized_name = _matchable_text(character.display_name)
+                if normalized_name and f" {normalized_name} " in normalized_scene:
+                    sentences.append(f"{character.display_name} has {appearance}.")
+                elif len(characters) == 1:
+                    sentences.append(f"The described person is {character.display_name}, with {appearance}.")
+                else:
+                    sentences.append(f"{character.display_name} has {appearance}.")
     for trigger in lora_trigger_terms or []:
         cleaned = _clean_context_text(trigger, 12)
         if cleaned:
@@ -655,7 +675,7 @@ def strengthen_prompt_style(prompt: str, bible: Bible | None) -> str:
     style_words = len(style_prose.split())
     scene_prompt = normalize_flux_prompt_prose(
         prompt,
-        max_words=max(80, FINAL_PROMPT_MAX_WORDS - style_words),
+        max_words=max(120, FINAL_PROMPT_MAX_WORDS - style_words),
     )
     return normalize_flux_prompt_prose(
         " ".join([scene_prompt, style_prose]),
@@ -669,6 +689,28 @@ def _clean_illustration_directions(value: object, max_words: int = 80) -> str:
     if len(words) > max_words:
         cleaned = " ".join(words[:max_words]).rstrip(" ,;:")
     return cleaned
+
+
+TEXT_BEARING_OBJECTS = re.compile(
+    r"\b(paper|papers|page|pages|letter|letters|note|notes|book|books|sign|signs|label|labels|"
+    r"poster|posters|newspaper|newspapers|document|documents|scroll|scrolls|placard|placards|"
+    r"inscription|inscriptions|writing|handwriting|caption|captions)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def scene_has_text_bearing_object(*values: object) -> bool:
+    """Only activate typography safeguards when the scene actually contains such an object."""
+    return any(TEXT_BEARING_OBJECTS.search(str(value or "")) for value in values)
+
+
+def text_surface_prompt_instruction(*values: object) -> str:
+    if not scene_has_text_bearing_object(*values):
+        return ""
+    return (
+        "- A text-bearing object is present. Describe its visible surface as blank, decorative, or unreadable "
+        "unless readable wording is explicitly important to this scene.\n"
+    )
 
 
 def synthesize_blurb_with_llm(
@@ -728,27 +770,22 @@ def synthesize_prompt_with_llm(
     bible_block = f"Illustration bible context:\n{bible_context}\n\n" if bible_context else ""
     directions = _clean_illustration_directions(illustration_directions)
     direction_block = f"Optional illustration directions (emphasis only):\n{directions}\n\n" if directions else ""
+    text_surface_requirement = text_surface_prompt_instruction(passage, scene_blurb)
     prompt = (
-        "Create a rich image prompt and its restrained animation direction for this passage. Use the scene blurb as the visual plan, "
+        "Create a concise image prompt and its restrained animation direction for this passage. Use the scene blurb as the visual plan, "
         "use the illustration bible to choose concrete scene-specific details, "
         "and use the passage only to resolve concrete visible details. Do not copy wording from the passage.\n\n"
         "Requirements:\n"
-        "- Write one connected paragraph of roughly 100 to 180 words, not comma-separated tags.\n"
-        "- Open with the main visible subject, active verb, and camera framing.\n"
-        "- Choose portrait or landscape from the scene's spatial needs. State exactly 'portrait-oriented 3:4 canvas' or 'landscape-oriented 4:3 canvas' in the first sentence.\n"
-        "- Prefer portrait for vertical posture, isolation, height, or narrow spaces; prefer landscape for groups, lateral motion, environmental breadth, or important left-to-right relationships. Do not alternate mechanically.\n"
-        "- Place the camera physically: name its side of the action, height, angle, and shot distance. Avoid a centered eye-level straight-on view unless formality or confrontation makes it intentional.\n"
-        "- Choose a motivated three-quarter, profile, over-the-shoulder, high, low, or foreground-framed viewpoint, and keep the defining body action and hand contact readable.\n"
-        "- Block every subject left, center, or right and in foreground, midground, or background. Name concrete foreground and background anchors that create depth.\n"
-        "- Flesh out named or implied characters with visible traits from the bible: age, role, clothing, posture, expression, hair/face cues, or social bearing.\n"
-        "- For every visible person, explicitly place the body and each visible limb: pose and orientation, left-hand/arm placement, right-hand/arm placement, gaze direction, gesture, and interaction.\n"
-        "- State the exact visible person count. Describe each person as one distinct complete body, assign every limb to its owner, use natural joint angles and weight-bearing support, and make every visible hand meet its intended person, prop, wall, floor, or support.\n"
-        "- Convert every likely failure into the correct visible result. Never mention malformed anatomy, unwanted alternatives, or negative-prompt terms.\n"
-        "- Include prop use and spatial staging: who is left or right of whom, what is in the foreground, what is behind the subject, and how the scene is framed.\n"
+        "- Write one connected paragraph of roughly 120 words, not comma-separated tags. Stay under 150 words even for a genuinely complex multi-subject interaction.\n"
+        "- Open with the main visible subject and active verb, and include the chosen 'portrait-oriented 3:4 canvas' or 'landscape-oriented 4:3 canvas' in the first sentence.\n"
+        "- Use each named Bible character's display name as the canonical subject name. A role such as woman, man, child, or doctor describes that same named person; never list it as another subject.\n"
+        "- Include only a motivated camera angle and the spatial relationship needed to make the action readable. Do not inventory every limb, prop, or foreground/background position.\n"
+        "- For important contact, name the relevant hand or support and what it touches. Omit generic anatomy safeguards and invisible or inactive limbs.\n"
+        "- Choose only a few identity-defining traits, concrete setting details, local colors, and one motivated light source.\n"
         "- Use period context to choose concrete clothing, architecture, and props, but do not restate the period label.\n"
         "- Choose scene-specific local colors and motivated lighting. Do not state the project art style, global palette, or visual tone; a deterministic combiner adds those afterward.\n"
-        "- If the passage is sparse, infer concrete visual details that fit the bible and blurb, but do not invent contradictory plot events.\n"
-        "- Describe signs, labels, handwriting, captions, and book pages affirmatively as blank, decorative, or unreadable when they appear.\n"
+        "- If the passage is sparse, infer only details needed to make the visible moment coherent; do not add unrelated props or plot events.\n"
+        f"{text_surface_requirement}"
         "- Avoid vague mood words unless they are tied to visible posture, expression, or staging.\n\n"
         "Animation prompt requirements:\n"
         "- Write one or two concise sentences for a four-second low-amplitude loop made from a few FLUX reference edits and optical-flow interpolation.\n"
@@ -762,7 +799,7 @@ def synthesize_prompt_with_llm(
         f"Passage:\n{passage}\n\n"
         'Output exactly {"positive_prompt":"...","animation_prompt":"..."}.'
     )
-    output = llm.complete(prompt=prompt, system_prompt=PROMPT_SYSTEM, max_tokens=620, temperature=0.22)
+    output = llm.complete(prompt=prompt, system_prompt=PROMPT_SYSTEM, max_tokens=360, temperature=0.22)
     try:
         payload = extract_json_object(output)
     except (json.JSONDecodeError, ValueError):
@@ -990,7 +1027,7 @@ def _preview_text_batch_max_tokens(config: LlmConfig, scene_count: int) -> int:
     except (TypeError, ValueError):
         context_size = 4096
     context_cap = max(512, min(3072, (context_size * 3) // 5))
-    return min(context_cap, max(512, 192 + max(1, scene_count) * 208))
+    return min(context_cap, max(384, 160 + max(1, scene_count) * 176))
 
 
 def _preview_text_scene_max_tokens(config: LlmConfig) -> int:
@@ -998,7 +1035,7 @@ def _preview_text_scene_max_tokens(config: LlmConfig) -> int:
         context_size = max(1024, int(config.n_ctx))
     except (TypeError, ValueError):
         context_size = 4096
-    return max(320, min(448, context_size // 8))
+    return max(256, min(320, context_size // 10))
 
 
 def _supports_parallel_scene_text(llm: object, scene_count: int) -> bool:
@@ -1051,6 +1088,13 @@ def _batch_scene_payload(requests: list[PreviewTextBatchRequest], bible: Bible |
         )
         if continuity:
             parts.append(f"Scene Bible continuity:\n{continuity}")
+        text_surface_instruction = text_surface_prompt_instruction(
+            request.passage,
+            existing_blurb,
+            prompt_seed,
+        ).strip()
+        if text_surface_instruction:
+            parts.append(f"Scene-specific typography rule:\n{text_surface_instruction.lstrip('- ')}")
         scene_blocks.append("\n".join(parts))
 
     return (
@@ -1118,8 +1162,8 @@ def _merge_plan_with_bible(
 
 def _render_scene_plans_payload(plans: dict[int, dict[str, str]]) -> str:
     return (
-        "Render every plan below, using each non-empty field once. The blurb and first prompt sentence must name "
-        "the setting or location. Fold physical_constraints into affirmative visible prose.\n\n"
+        "Render every plan below, selecting only outcome-critical fields. The blurb and prompt must identify "
+        "the setting or location. Fold only scene-critical physical constraints into affirmative visible prose.\n\n"
         "Output schema:\n"
         '{"scenes":[{"index":1,"blurb":"","positive_prompt":"","animation_prompt":""}]}\n\n'
         "Plans:\n"
@@ -1181,7 +1225,7 @@ def _coerce_batch_scene_payloads(payload: dict[str, Any]) -> dict[int, dict[str,
         clean_positive = (
             ""
             if is_output_template_placeholder(positive)
-            else normalize_flux_prompt_prose(positive, max_words=220)
+            else normalize_flux_prompt_prose(positive, max_words=SCENE_PROMPT_MAX_WORDS)
         )
         clean_animation = (
             "" if is_output_template_placeholder(animation) else normalize_animation_prompt(animation)
@@ -1227,7 +1271,7 @@ def _ensure_rendered_plan_context(rendered: dict[str, str], plan: dict[str, str]
         context = _clean_plan_value("; ".join(missing), 40)
         result["positive_prompt"] = normalize_flux_prompt_prose(
             f"The setting is {context}. {result['positive_prompt']}",
-            max_words=240,
+            max_words=FINAL_PROMPT_MAX_WORDS,
         )
     blocking_details = [
         plan.get("camera_angle", ""),
@@ -1245,7 +1289,7 @@ def _ensure_rendered_plan_context(rendered: dict[str, str], plan: dict[str, str]
         direction = _clean_plan_value("; ".join(blocking_missing), 72)
         result["positive_prompt"] = normalize_flux_prompt_prose(
             f"{result['positive_prompt'].rstrip('.!?')}. Place the camera and subjects as follows: {direction}.",
-            max_words=260,
+            max_words=FINAL_PROMPT_MAX_WORDS,
         )
     blurb_missing = [detail for detail in details if detail and not _text_covers_plan_detail(result.get("blurb", ""), detail)]
     if blurb_missing and result.get("blurb"):
@@ -1319,7 +1363,7 @@ def synthesize_preview_text_batch_with_llm(
             else _preview_text_batch_max_tokens(config.llm, len(requests))
         )
     parallel = _supports_parallel_scene_text(llm, len(requests))
-    per_completion_max_tokens = max_tokens or (448 if parallel else max(512, 192 + len(requests) * 208))
+    per_completion_max_tokens = max_tokens or (320 if parallel else max(384, 160 + len(requests) * 176))
     render_max_tokens = per_completion_max_tokens * len(requests) if parallel else per_completion_max_tokens
     render_generated_tokens = 0
 
@@ -1791,7 +1835,7 @@ def is_usable_image_prompt(prompt: str, source_passage: str) -> bool:
         return False
     comma_clauses = len([part for part in normalized.split(",") if part.strip()])
     sentences = len([part for part in re.split(r"[.!?]+", normalized) if part.strip()])
-    if comma_clauses < 3 and not (sentences >= 2 and len(words) >= 35):
+    if comma_clauses < 3 and sentences < 2 and len(words) < 30:
         return False
     if not has_visual_prompt_term(normalized):
         return False
@@ -1910,7 +1954,7 @@ def prepare_preview_text(
             )
             candidate = normalize_flux_prompt_prose(
                 synthesis,
-                max_words=220,
+                max_words=SCENE_PROMPT_MAX_WORDS,
             )
             animation_prompt = (
                 normalize_animation_prompt(getattr(synthesis, "animation_prompt", ""))
@@ -1949,13 +1993,14 @@ def prepare_preview_text(
         def finalize_generated_prompt(candidate_prompt: str) -> str:
             scene_prompt = normalize_flux_prompt_prose(
                 remove_prompt_conflicts_with_context(candidate_prompt, context_terms),
-                max_words=230,
+                max_words=SCENE_PROMPT_MAX_WORDS,
             )
             continuity = scene_continuity_prose(
                 bible,
                 passage,
                 entity_ids,
                 lora_trigger_terms,
+                scene_prompt=scene_prompt,
             )
             continuity_sentences = [
                 sentence.strip()
@@ -1965,7 +2010,7 @@ def prepare_preview_text(
             ]
             scene_with_continuity = normalize_flux_prompt_prose(
                 " ".join([scene_prompt, *continuity_sentences]),
-                max_words=260,
+                max_words=FINAL_PROMPT_MAX_WORDS,
             )
             return strengthen_prompt_style(scene_with_continuity, bible)
 

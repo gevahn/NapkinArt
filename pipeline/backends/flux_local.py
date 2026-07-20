@@ -15,6 +15,7 @@ from typing import Any, Callable, TypeVar
 from PIL import Image
 
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     ImageBackendConfig,
     global_config_path,
@@ -1125,6 +1126,7 @@ class FluxLocalBackend(ImageBackend):
             "flux2_klein_kv_fp8_local",
             "flux2_klein_qint8_local",
             "flux2_klein_4b_int8_local",
+            SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
         }:
             return True
         if model_path is None:
@@ -1145,7 +1147,10 @@ class FluxLocalBackend(ImageBackend):
         return self._model_class_name(model_path) == "Flux2KleinKVOffloadPipeline"
 
     def _is_flux2_klein_4b_int8(self) -> bool:
-        return self.config.type == "flux2_klein_4b_int8_local"
+        return self.config.type in {"flux2_klein_4b_int8_local", SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND}
+
+    def _is_flux2_klein_4b_int8_shared_qwen(self) -> bool:
+        return self.config.type == SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND
 
     def _is_flux2_klein_fp8(self) -> bool:
         return self.config.type in FLUX2_KLEIN_FP8_TYPES
@@ -1155,7 +1160,7 @@ class FluxLocalBackend(ImageBackend):
             "flux2-klein-qint8"
             if self.config.type == "flux2_klein_qint8_local"
             else "flux2-klein-4b-int8"
-            if self.config.type == "flux2_klein_4b_int8_local"
+            if self.config.type in {"flux2_klein_4b_int8_local", SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND}
             else "flux2-klein-layerwise-fp8"
             if self.config.type == "flux2_klein_layerwise_fp8_local"
             else "flux2-klein-kv-fp8"
@@ -1693,6 +1698,7 @@ class FluxLocalBackend(ImageBackend):
     def _load_flux2_klein_4b_int8(self, model_path: Path, dtype: object, torch: object) -> None:
         load_started_at = time.perf_counter()
         stages: list[dict[str, object]] = []
+        shared_qwen = self._is_flux2_klein_4b_int8_shared_qwen()
         self._validate_flux2_klein_4b_int8_path(model_path)
         component_path = self._resolve_flux2_klein_4b_component_path(model_path)
         try:
@@ -1716,8 +1722,9 @@ class FluxLocalBackend(ImageBackend):
         spec.loader.exec_module(module)
         transformer_cls = getattr(module, "QuantizedFlux2Transformer2DModel")
 
-        self.model_family = "flux2_klein_4b_int8"
+        self.model_family = "flux2_klein_4b_int8_shared_qwen" if shared_qwen else "flux2_klein_4b_int8"
         direct_to_cuda = self._prefer_direct_cuda_load()
+        shared_runtime = None
         try:
             quantized_transformer = self._time_stage(
                 stages,
@@ -1731,50 +1738,61 @@ class FluxLocalBackend(ImageBackend):
             )
             transformer = getattr(quantized_transformer, "_wrapped", quantized_transformer)
 
-            config = self._time_stage(
-                stages,
-                "quant_text_encoder_config_load",
-                lambda: AutoConfig.from_pretrained(
-                    str(model_path / "text_encoder"),
-                    trust_remote_code=True,
-                    local_files_only=True,
-                ),
-            )
+            if shared_qwen:
+                from pipeline.flux2_qwen_runtime import shared_flux2_qwen_runtime
 
-            def create_text_encoder() -> object:
-                with init_empty_weights():
-                    return Qwen3ForCausalLM(config)
+                shared_runtime = self._time_stage(
+                    stages,
+                    "shared_qwen_load",
+                    lambda: shared_flux2_qwen_runtime(model_path),
+                )
+                text_encoder = shared_runtime.model
+                tokenizer = shared_runtime.tokenizer
+            else:
+                config = self._time_stage(
+                    stages,
+                    "quant_text_encoder_config_load",
+                    lambda: AutoConfig.from_pretrained(
+                        str(model_path / "text_encoder"),
+                        trust_remote_code=True,
+                        local_files_only=True,
+                    ),
+                )
 
-            text_encoder = self._time_stage(stages, "quant_text_encoder_init", create_text_encoder)
-            qmap = self._time_stage(
-                stages,
-                "quant_text_encoder_qmap_load",
-                lambda: _read_json(model_path / "text_encoder" / "quanto_qmap.json"),
-            )
-            state_dict = self._time_stage(
-                stages,
-                "quant_text_encoder_weights_load",
-                lambda: load_file(str(model_path / "text_encoder" / "model.safetensors"), device="cpu"),
-            )
-            self._time_stage(
-                stages,
-                "quant_text_encoder_apply",
-                lambda: requantize(text_encoder, state_dict=state_dict, quantization_map=qmap),
-            )
-            del state_dict
-            gc.collect()
-            if hasattr(text_encoder, "eval"):
-                text_encoder.eval()
-            text_encoder = self._time_stage(
-                stages,
-                "quant_text_encoder_to_cuda",
-                lambda: text_encoder.to(self.device),
-            )
-            tokenizer = self._time_stage(
-                stages,
-                "tokenizer_load",
-                lambda: AutoTokenizer.from_pretrained(str(model_path / "tokenizer"), local_files_only=True),
-            )
+                def create_text_encoder() -> object:
+                    with init_empty_weights():
+                        return Qwen3ForCausalLM(config)
+
+                text_encoder = self._time_stage(stages, "quant_text_encoder_init", create_text_encoder)
+                qmap = self._time_stage(
+                    stages,
+                    "quant_text_encoder_qmap_load",
+                    lambda: _read_json(model_path / "text_encoder" / "quanto_qmap.json"),
+                )
+                state_dict = self._time_stage(
+                    stages,
+                    "quant_text_encoder_weights_load",
+                    lambda: load_file(str(model_path / "text_encoder" / "model.safetensors"), device="cpu"),
+                )
+                self._time_stage(
+                    stages,
+                    "quant_text_encoder_apply",
+                    lambda: requantize(text_encoder, state_dict=state_dict, quantization_map=qmap),
+                )
+                del state_dict
+                gc.collect()
+                if hasattr(text_encoder, "eval"):
+                    text_encoder.eval()
+                text_encoder = self._time_stage(
+                    stages,
+                    "quant_text_encoder_to_cuda",
+                    lambda: text_encoder.to(self.device),
+                )
+                tokenizer = self._time_stage(
+                    stages,
+                    "tokenizer_load",
+                    lambda: AutoTokenizer.from_pretrained(str(model_path / "tokenizer"), local_files_only=True),
+                )
             vae = self._load_diffusers_model_direct_or_cpu(
                 AutoencoderKLFlux2,
                 model_path / "vae",
@@ -1825,6 +1843,10 @@ class FluxLocalBackend(ImageBackend):
                 "transformer_path": str(model_path),
                 "text_encoder_quantized": True,
                 "transformer_quantized": True,
+                "shared_qwen_resident": shared_qwen,
+                "text_encoder_quantization": (
+                    str(getattr(shared_runtime, "quantization", "int8")) if shared_runtime is not None else "int8"
+                ),
             },
         )
 

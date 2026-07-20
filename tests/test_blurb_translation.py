@@ -29,6 +29,7 @@ from pipeline.preview_pipeline import (
     merge_prompt_with_bible_context,
     normalize_negative_prompt,
     normalize_image_prompt,
+    normalize_flux_prompt_prose,
     prepare_preview_text_batch,
     prompt_llm_requires_image_backend_release,
     preview_llm_cache_is_loaded,
@@ -213,28 +214,40 @@ class BlurbTranslationTests(unittest.TestCase):
         )
 
         self.assertIn("leans over", prompt)
-        self.assertIn("body language", llm.system_prompt)
-        self.assertIn("100 to 180 words", llm.system_prompt)
-        self.assertIn("character traits", llm.system_prompt)
-        self.assertIn("Open with the main visible subject, active verb, and camera framing", llm.prompt)
+        self.assertIn("roughly 120 words", llm.system_prompt)
+        self.assertIn("canonical subject", llm.system_prompt)
+        self.assertIn("Open with the main visible subject and active verb", llm.prompt)
         self.assertIn("portrait-oriented 3:4 canvas", llm.prompt)
         self.assertIn("landscape-oriented 4:3 canvas", llm.prompt)
-        self.assertIn("Avoid a centered eye-level straight-on view", llm.prompt)
-        self.assertIn("Block every subject left, center, or right", llm.prompt)
-        self.assertIn("Flesh out named or implied characters", llm.prompt)
-        self.assertIn("left-hand/arm placement", llm.prompt)
-        self.assertIn("right-hand/arm placement", llm.prompt)
-        self.assertIn("foreground", llm.prompt)
+        self.assertIn("canonical subject name", llm.prompt)
+        self.assertIn("Do not inventory every limb", llm.prompt)
+        self.assertIn("Omit generic anatomy safeguards", llm.prompt)
         self.assertIn("Use period context to choose concrete clothing", llm.prompt)
         self.assertIn("Do not state the project art style, global palette, or visual tone", llm.prompt)
         self.assertIn("Do not restate the project art style, global palette, visual tone, or period label", llm.system_prompt)
-        self.assertNotIn("Include period-accurate clothing, setting, architecture, props, light, palette", llm.prompt)
-        self.assertIn("affirmatively as blank, decorative, or unreadable", llm.prompt)
-        self.assertIn("assign every limb to its owner", llm.prompt)
+        self.assertNotIn("text-bearing object is present", llm.prompt)
+        self.assertNotIn("assign every limb to its owner", llm.prompt)
         self.assertIn("Optional illustration directions (emphasis only)", llm.prompt)
         self.assertIn("Focus on action and the physical strain", llm.prompt)
-        self.assertGreaterEqual(llm.max_tokens, 340)
+        self.assertLessEqual(llm.max_tokens, 360)
         self.assertGreater(llm.temperature, 0.15)
+
+    def test_prompt_synthesis_only_mentions_blank_surfaces_for_text_bearing_scenes(self) -> None:
+        class FakeLLM:
+            def __init__(self) -> None:
+                self.prompts: list[str] = []
+
+            def complete(self, prompt: str, **_kwargs) -> str:
+                self.prompts.append(prompt)
+                return '{"positive_prompt":"A concise painterly scene with warm light.","animation_prompt":""}'
+
+        llm = FakeLLM()
+        synthesize_prompt_with_llm("Sophie crosses the empty courtyard.", llm=llm)
+        synthesize_prompt_with_llm("Sophie opens the letter beside the window.", llm=llm)
+
+        self.assertNotIn("text-bearing object is present", llm.prompts[0])
+        self.assertIn("text-bearing object is present", llm.prompts[1])
+        self.assertIn("blank, decorative, or unreadable", llm.prompts[1])
 
     def test_negative_prompt_synthesis_requests_scene_contradictions(self) -> None:
         class FakeLLM:
@@ -343,7 +356,8 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("hand and head fixed", payloads[0]["animation_prompt"])
         self.assertEqual(payloads[0]["negative_prompt"], "")
         self.assertIn("Silently analyze each scene", llm.system_prompt)
-        self.assertIn("affirmative anatomy and contact constraints", llm.system_prompt)
+        self.assertIn("Never append generic anatomy safeguards", llm.system_prompt)
+        self.assertIn("canonical subject", llm.system_prompt)
         self.assertIn("two or three coherent low-amplitude motion channels", llm.system_prompt)
         self.assertIn("Return one complete entry for every exact input index", llm.prompt)
         self.assertIn("Scene index: 0", llm.prompt)
@@ -353,7 +367,7 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("Scene Bible continuity", llm.prompt)
         self.assertIn("Optional illustration directions (emphasis only", llm.prompt)
         self.assertIn("Focus on mood and the narrow setting.", llm.prompt)
-        self.assertEqual(llm.max_tokens, 512)
+        self.assertEqual(llm.max_tokens, 384)
 
     def test_batch_scene_text_renders_once_with_required_setting_and_blocking(self) -> None:
         class PlanningLLM:
@@ -543,7 +557,7 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertTrue(
             any(
                 phase == "llm_render"
-                and "304/608 tokens" in label
+                and "256/512 tokens" in label
                 and current == 52
                 and total == 100
                 for _index, phase, label, current, total in progress_events
@@ -1362,7 +1376,7 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("silver hair and lined face", prompt)
         self.assertIn("left hand braced on carved chair", prompt)
         self.assertIn("tall mullioned window behind the desk", prompt)
-        self.assertIn("three-quarter storybook composition", prompt)
+        self.assertLessEqual(len(prompt.split()), 200)
 
     def test_bible_context_selects_relevant_location(self) -> None:
         passage = "I was born at Naples."
@@ -1371,13 +1385,30 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("Naples", bible_context_for_scene(bible, passage))
         self.assertIn("Naples", bible_prompt_terms(bible, passage))
 
+    def test_bible_context_treats_named_character_and_generic_blurb_as_one_subject(self) -> None:
+        bible = self._frankenstein_bible()
+        bible.characters["sophie"] = Character(
+            id="sophie",
+            display_name="Sophie",
+            blurb="A young woman who serves as the household physician.",
+            approximate_age="young adult",
+            hair="dark braided hair",
+        )
+
+        context = bible_context_for_scene(bible, "The physician enters.", ["sophie"])
+
+        self.assertIn("Sophie (canonical name)", context)
+        self.assertIn("dark braided hair", context)
+        self.assertNotIn("A young woman", context)
+        self.assertEqual(context.count("Sophie"), 1)
+
     def test_style_anchor_terms_are_one_canonical_project_contract(self) -> None:
         anchor = style_anchor_terms(self._frankenstein_bible())
 
-        self.assertTrue(anchor.startswith("Render the scene using painterly literary illustration style"))
+        self.assertTrue(anchor.startswith("Render in painterly literary illustration style"))
         self.assertEqual(anchor, style_contract_prose(self._frankenstein_bible()))
-        self.assertEqual(anchor.count("Render the scene using"), 1)
-        self.assertIn("humane, composed visual tone", anchor)
+        self.assertEqual(anchor.count("Render in"), 1)
+        self.assertIn("visual tone humane, composed", anchor)
         self.assertEqual(anchor.lower().count("painterly"), 1)
         self.assertIn("muted greens", anchor)
         self.assertIn("faithful to early nineteenth-century Europe", anchor)
@@ -1387,7 +1418,7 @@ class BlurbTranslationTests(unittest.TestCase):
         prompt = strengthen_prompt_style("Victor bends over glass instruments, Geneva study", self._frankenstein_bible())
 
         self.assertTrue(prompt.startswith("Victor bends over glass instruments"))
-        self.assertEqual(prompt.count("Render the scene using painterly literary illustration style"), 1)
+        self.assertEqual(prompt.count("Render in painterly literary illustration style"), 1)
         self.assertIn("faithful to early nineteenth-century Europe", prompt)
         self.assertNotIn("scene-appropriate light", prompt)
 
@@ -1397,11 +1428,56 @@ class BlurbTranslationTests(unittest.TestCase):
 
         prompt = strengthen_prompt_style(scene, bible)
 
-        self.assertTrue(prompt.startswith("Show scene-specific blocking detail 0"))
-        self.assertEqual(prompt.count("Render the scene using painterly literary illustration style"), 1)
+        self.assertTrue(prompt.startswith("scene-specific blocking detail 0"))
+        self.assertNotIn("Also show", prompt)
+        self.assertEqual(prompt.count("Render in painterly literary illustration style"), 1)
         self.assertIn("muted greens", prompt)
         self.assertIn("warm candlelit browns", prompt)
-        self.assertLessEqual(len(prompt.split()), 300)
+        self.assertLessEqual(len(prompt.split()), 200)
+
+    def test_style_contract_uses_complete_thoughts_from_long_bible_fields(self) -> None:
+        bible = Bible(
+            world_setting=WorldSetting(
+                art_style=(
+                    "Realistic with a focus on texture and atmosphere. "
+                    "The lighting is often dramatic, with stark contrasts between light and shadow."
+                ),
+                visual_tone=(
+                    "Cold, stark, and haunting. "
+                    "The imagery is dominated by snow, ice, and an indifferent sky."
+                ),
+                palette=(
+                    "Cool tones of white, blue, and gray, with occasional warm firelight. "
+                    "The color palette reflects emotional coldness."
+                ),
+            )
+        )
+
+        contract = style_contract_prose(bible)
+
+        self.assertIn("texture and atmosphere", contract)
+        self.assertIn("visual tone cold, stark, and haunting", contract)
+        self.assertIn("cool tones of white, blue, and gray", contract)
+        self.assertNotIn("The lighting is often", contract)
+        self.assertNotIn("The imagery is dominated", contract)
+
+    def test_large_prompt_cap_drops_a_trailing_sentence_instead_of_cutting_it(self) -> None:
+        first_sentence = " ".join(["scene"] * 120) + "."
+        trailing_sentence = " ".join(["location"] * 100) + "."
+
+        prompt = normalize_flux_prompt_prose(f"{first_sentence} {trailing_sentence}", max_words=200)
+
+        self.assertEqual(len(prompt.split()), 120)
+        self.assertNotIn("location", prompt)
+
+    def test_comma_heavy_named_character_is_not_split_into_a_second_subject(self) -> None:
+        prompt = normalize_flux_prompt_prose(
+            "Sophie, a young woman, dark braided hair, blue walking dress, crossing a stone courtyard"
+        )
+
+        self.assertTrue(prompt.startswith("Sophie, a young woman"))
+        self.assertNotIn("Show Sophie", prompt)
+        self.assertNotIn("Also show a young woman", prompt)
 
     def test_run_preview_pipeline_sends_strengthened_style_prompt(self) -> None:
         bible = self._frankenstein_bible()
@@ -1433,10 +1509,11 @@ class BlurbTranslationTests(unittest.TestCase):
         generate.assert_called_once()
         sent_prompt = generate.call_args.kwargs["prompt"]
         self.assertEqual(sent_prompt, prompt)
-        self.assertEqual(sent_prompt.count("Render the scene using painterly literary illustration style"), 1)
+        self.assertEqual(sent_prompt.count("Render in painterly literary illustration style"), 1)
         self.assertIn("muted greens", sent_prompt)
-        self.assertIn("distinct complete bodies", sent_prompt)
-        self.assertIn("every limb correctly connected to its owner", sent_prompt)
+        self.assertNotIn("distinct complete bodies", sent_prompt)
+        self.assertNotIn("every limb correctly connected to its owner", sent_prompt)
+        self.assertLessEqual(len(sent_prompt.split()), 200)
 
     def test_prompt_fallback_uses_preserved_blurb(self) -> None:
         blurb = "She looks tense in a dusky hallway with one hand on the doorframe."
@@ -1533,7 +1610,7 @@ class BlurbTranslationTests(unittest.TestCase):
                 )
 
         generate.assert_called_once()
-        self.assertIn("Render the scene using a source-grounded book-illustration treatment", prompt)
+        self.assertIn("Render in a source-grounded book-illustration treatment", prompt)
         self.assertTrue(blurb)
 
     def test_prompt_visual_terms_do_not_match_inside_words(self) -> None:

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     GlobalConfig,
@@ -25,6 +26,22 @@ def _shared_config(path: str = "shared-components") -> GlobalConfig:
             type=SHARED_FLUX2_QWEN_IMAGE_BACKEND,
             model_path="base-model",
             transformer_path=path,
+        ),
+    )
+
+
+def _low_shared_config(path: str = "flux2-klein-4b-int8") -> GlobalConfig:
+    return GlobalConfig(
+        llm=LlmConfig(
+            backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+            model_path=path,
+            n_ctx=4096,
+            n_gpu_layers=-1,
+        ),
+        image_backend=ImageBackendConfig(
+            type=SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
+            model_path=path,
+            transformer_path="flux2-klein-4b-components",
         ),
     )
 
@@ -82,6 +99,15 @@ class ModelLifecycleTests(unittest.TestCase):
         changed = _shared_config("different-components")
         with self.assertRaisesRegex(RuntimeError, "Restart"):
             model_lifecycle.require_shared_pipeline_ready(changed.llm, changed.image_backend)
+
+    def test_startup_manages_low_int8_pair_as_one_resident_pipeline(self) -> None:
+        config = _low_shared_config()
+        with patch("pipeline.generation.preload_shared_flux2_qwen_pipeline", return_value=True) as preload:
+            self.assertTrue(model_lifecycle.start_configured_models(config))
+
+        preload.assert_called_once_with(config)
+        self.assertTrue(model_lifecycle.shared_pipeline_is_resident())
+        self.assertTrue(model_lifecycle.shared_pipeline_cache_is_protected())
 
     def test_shared_cache_mutation_is_blocked_until_shutdown(self) -> None:
         from pipeline.flux2_qwen_runtime import reset_shared_flux2_qwen_runtime

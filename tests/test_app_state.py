@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,7 @@ from bible.lora_registry import LoraEntry, compute_sha256, load_registry, save_r
 from bible.project import ImageGenSettings, get_chapter_path, init_project_folder, load_project, save_project
 from bible.vignette import Vignette, VignetteStatus, list_versions, load_version, load_vignettes, save_vignettes
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     GlobalConfig,
@@ -167,6 +169,77 @@ class AppStateTests(unittest.TestCase):
 
         runtime.startup_models_complete = True
         self.assertEqual(runtime.model_startup_fraction(now=121.0), 1.0)
+
+    def test_startup_percentage_never_moves_backwards_when_stage_events_regress(self) -> None:
+        runtime = NapkinArtRuntime(startup_models_started=True)
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Loading shared Qwen encoder",
+            detail="shared_qwen_load",
+        )
+        runtime.startup_progress_updated_at = 100.0
+        qwen_fraction = runtime.model_startup_fraction(now=118.0)
+
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Unmapped compatibility step",
+            detail="unknown_stage",
+        )
+        runtime.startup_progress_updated_at = 119.0
+        later_fraction = runtime.model_startup_fraction(now=120.0)
+
+        self.assertGreater(qwen_fraction, 0.06)
+        self.assertEqual(later_fraction, qwen_fraction)
+
+    def test_startup_maps_prequantized_flux_load_after_qwen(self) -> None:
+        runtime = NapkinArtRuntime(startup_models_started=True)
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Loading shared Qwen encoder",
+            detail="shared_qwen_load",
+        )
+        runtime.startup_progress_updated_at = 100.0
+        qwen_fraction = runtime.model_startup_fraction(now=118.0)
+
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Streaming FP8 FLUX transformer",
+            detail="transformer_load_prequantized_fp8",
+        )
+        runtime.startup_progress_updated_at = 119.0
+        transformer_fraction = runtime.model_startup_fraction(now=129.0)
+
+        self.assertGreater(transformer_fraction, qwen_fraction)
+        self.assertGreaterEqual(transformer_fraction, 0.24)
+        self.assertLess(transformer_fraction, 0.82)
+
+    def test_completed_substage_does_not_jump_startup_to_one_hundred_percent(self) -> None:
+        runtime = NapkinArtRuntime(startup_models_started=True)
+        runtime.startup_model_progress = ImageProgress(
+            "load",
+            "Loading VAE",
+            current=1,
+            total=1,
+            detail="vae_load",
+        )
+        runtime.startup_progress_updated_at = 100.0
+
+        fraction = runtime.model_startup_fraction(now=104.0)
+
+        self.assertGreaterEqual(fraction, 0.82)
+        self.assertLess(fraction, 0.91)
+
+        runtime.startup_model_progress = ImageProgress(
+            "startup",
+            "Combined model ready",
+            current=1,
+            total=1,
+        )
+        runtime.startup_progress_updated_at = 105.0
+        self.assertEqual(runtime.model_startup_fraction(now=105.0), 0.995)
+
+        runtime.startup_models_complete = True
+        self.assertEqual(runtime.model_startup_fraction(now=106.0), 1.0)
 
     def test_runtime_eagerly_preloads_configured_shared_pipeline(self) -> None:
         runtime = NapkinArtRuntime()
@@ -399,6 +472,105 @@ class AppStateTests(unittest.TestCase):
         self.assertIn("Third chapter opens", view.passages[0])
         self.assertNotIn("Project Gutenberg", "\n".join(view.passages))
 
+    def test_markerless_manuscript_is_balanced_into_roughly_eight_thousand_word_chapters(self) -> None:
+        paragraphs = [
+            " ".join(f"paragraph{paragraph}_word{word}" for word in range(1000))
+            for paragraph in range(20)
+        ]
+        text = "\n\n".join(paragraphs)
+
+        entries = detect_chapter_entries(text)
+        word_counts = [
+            len(text[int(entry["_start"]) : int(entry["_end"])].split())
+            for entry in entries
+        ]
+
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(word_counts, [7000, 6000, 7000])
+        self.assertTrue(all(entry["source"] == "auto-length" for entry in entries))
+        self.assertEqual(entries[0]["_start"], 0)
+        self.assertEqual(entries[-1]["_end"], len(text))
+        self.assertTrue(
+            all(left["_end"] == right["_start"] for left, right in zip(entries, entries[1:]))
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            init_project_folder(folder, mode="illustrate")
+            (folder / "input.txt").write_text(text, encoding="utf-8")
+            view = load_project_view(folder, defer_missing_segmentation=True)
+
+        self.assertEqual(view.chapter_count, 3)
+        self.assertEqual([chapter.title for chapter in view.chapters], ["Chapter 1", "Chapter 2", "Chapter 3"])
+
+    def test_short_markerless_manuscript_remains_one_chapter(self) -> None:
+        text = "A markerless short story remains intact."
+
+        entries = detect_chapter_entries(text)
+
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["source"], "auto-length")
+        self.assertEqual(text[int(entries[0]["_start"]) : int(entries[0]["_end"])], text)
+
+    def test_markerless_chapter_sizing_uses_token_offsets_instead_of_word_count(self) -> None:
+        paragraphs = [
+            " ".join(f"compound{paragraph}_{word}" for word in range(1000))
+            for paragraph in range(6)
+        ]
+        text = "\n\n".join(paragraphs)
+
+        def two_tokens_per_word(value: str) -> list[tuple[int, int]]:
+            offsets: list[tuple[int, int]] = []
+            for match in re.finditer(r"\b[\w'-]+\b", value):
+                midpoint = match.start() + max(1, (match.end() - match.start()) // 2)
+                offsets.extend([(match.start(), midpoint), (midpoint, match.end())])
+            return offsets
+
+        entries = detect_chapter_entries(
+            text,
+            token_offsets=two_tokens_per_word,
+            target_tokens=8000,
+        )
+        chapter_token_counts = [
+            len(two_tokens_per_word(text[int(entry["_start"]) : int(entry["_end"])]))
+            for entry in entries
+        ]
+
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(chapter_token_counts, [6000, 6000])
+        self.assertTrue(all(entry["source"] == "auto-token" for entry in entries))
+
+    def test_project_open_uses_the_resident_tokenizer_for_markerless_chapters(self) -> None:
+        paragraphs = [
+            " ".join(f"compound{paragraph}_{word}" for word in range(1000))
+            for paragraph in range(6)
+        ]
+        text = "\n\n".join(paragraphs)
+
+        def two_tokens_per_word(value: str) -> list[tuple[int, int]]:
+            offsets: list[tuple[int, int]] = []
+            for match in re.finditer(r"\b[\w'-]+\b", value):
+                midpoint = match.start() + max(1, (match.end() - match.start()) // 2)
+                offsets.extend([(match.start(), midpoint), (midpoint, match.end())])
+            return offsets
+
+        resident_llm = type("ResidentLlm", (), {"token_offsets": staticmethod(two_tokens_per_word)})()
+        config = GlobalConfig()
+        config.llm.n_ctx = 16384
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            init_project_folder(folder, mode="illustrate")
+            (folder / "input.txt").write_text(text, encoding="utf-8")
+            with (
+                patch("pipeline.llm.text_llm_cache_is_loaded", return_value=True),
+                patch("pipeline.llm.cached_text_llm", return_value=resident_llm),
+                patch("pipeline.model_lifecycle.runtime_config", return_value=config),
+            ):
+                view = load_project_view(folder, defer_missing_segmentation=True)
+
+        self.assertEqual(view.chapter_count, 2)
+        self.assertTrue(all(chapter.source == "auto-token" for chapter in view.chapters))
+
     def test_ui_fixture_loads_status_lock_and_versions(self) -> None:
         view = load_project_view(TEST_PROJECT)
 
@@ -556,6 +728,7 @@ class AppStateTests(unittest.TestCase):
                 "Chapter 1\n\nOne sentence. Another visual beat.",
                 use_llm=True,
                 target_count=10,
+                illustration_directions="",
             )
             self.assertEqual(view.passages, ["One sentence.", "Another visual beat."])
             self.assertEqual([vignette.source_text for vignette in saved], ["One sentence.", "Another visual beat."])
@@ -594,6 +767,7 @@ class AppStateTests(unittest.TestCase):
                 is_storyboard=False,
                 use_llm=True,
                 target_count=state.target_vignettes_per_chapter,
+                illustration_directions="",
             )
             self.assertEqual([vignette.source_text for vignette in saved], ["One sentence.", "Another visual beat."])
             self.assertEqual(state.manuscript_status, "2 LLM vignettes")
@@ -3395,6 +3569,7 @@ class AppStateTests(unittest.TestCase):
                 is_storyboard=False,
                 use_llm=True,
                 target_count=state.target_vignettes_per_chapter,
+                illustration_directions="",
             )
             self.assertEqual((folder / "input.txt").read_text(encoding="utf-8").strip(), state.manuscript_draft)
             self.assertEqual(state.project.passages, ["First new scene.", "Second new scene."])
@@ -3420,6 +3595,11 @@ class AppStateTests(unittest.TestCase):
             ) as segment:
                 self.assertTrue(state.resegment_current_chapter(force=True, start_worker=False))
                 segment.assert_not_called()
+                self.assertEqual(state.project.passages, [])
+                self.assertEqual(state.project.vignettes, [])
+                self.assertEqual(state.project.vignette_count, 0)
+                self.assertFalse((get_chapter_path(folder, 1) / "vignettes.json").exists())
+                self.assertEqual(state.current_vignette().status, "segmenting")
                 self._run_next_worker_task(state)
 
             saved_vignettes = load_vignettes(get_chapter_path(folder, 1))
@@ -3429,6 +3609,7 @@ class AppStateTests(unittest.TestCase):
                 is_storyboard=False,
                 use_llm=True,
                 target_count=state.target_vignettes_per_chapter,
+                illustration_directions="",
             )
             self.assertEqual(state.project.passages, ["First stable scene.", "Second stable scene."])
             self.assertEqual([vignette.source_text for vignette in saved_vignettes], state.project.passages)
@@ -3500,7 +3681,7 @@ class AppStateTests(unittest.TestCase):
         self.assertLessEqual(portrait[0] * portrait[1], 2_000_000)
         self.assertLessEqual(landscape[0] * landscape[1], 2_000_000)
 
-    def test_resegment_warns_then_clears_queue_and_artifacts(self) -> None:
+    def test_segment_click_confirms_then_clears_scenes_queue_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir) / "ui_project"
             project_data = init_project_folder(folder, mode="illustrate")
@@ -3520,19 +3701,32 @@ class AppStateTests(unittest.TestCase):
                 "ui.app.segment_chapter_passages",
                 return_value=VignetteSegmentationResult(["Fresh scene."], source="llm"),
             ) as segment:
-                self.assertFalse(state.request_resegment_current_chapter())
+                self.assertFalse(state.request_resegment_current_chapter(start_worker=False))
                 segment.assert_not_called()
-                self.assertTrue(state.show_segment_warning)
-                self.assertIn("generated images or saved versions exist", state.segment_warning_reasons)
+                self.assertTrue(state.show_resegment_confirmation)
+                self.assertIn("saved scene prompts or summaries", state.resegment_confirmation_reasons)
+                self.assertIn("generated images or saved versions", state.resegment_confirmation_reasons)
+                self.assertTrue((chapter_path / "vignettes.json").exists())
                 self.assertTrue((chapter_path / "images").exists())
                 self.assertTrue(state.generation_queued)
 
                 self.assertTrue(state.confirm_resegment_current_chapter(start_worker=False))
                 segment.assert_not_called()
+                self.assertFalse(state.show_resegment_confirmation)
+                self.assertFalse((chapter_path / "vignettes.json").exists())
+                self.assertFalse((chapter_path / "images").exists())
+                self.assertEqual(state.project.passages, [])
+                self.assertEqual(state.project.vignettes, [])
+                self.assertEqual(state.project.vignette_count, 0)
+                self.assertEqual(state.prompt, "")
+                self.assertEqual(state.negative_prompt, "")
+                self.assertEqual(state.blurb, PENDING_SCENE_BLURB)
+                self.assertFalse(state.generation_queued)
+                self.assertEqual(state.generation_jobs, [])
+                self.assertEqual(state.generation_worker.pending_count(), 1)
                 self._run_next_worker_task(state)
 
             saved_after = load_vignettes(chapter_path)
-            self.assertFalse(state.show_segment_warning)
             self.assertEqual([vignette.source_text for vignette in saved_after], ["Fresh scene."])
             self.assertEqual(saved_after[0].status, VignetteStatus.PENDING)
             self.assertFalse((chapter_path / "images").exists())
@@ -3541,6 +3735,55 @@ class AppStateTests(unittest.TestCase):
             self.assertEqual(state.generation_worker.pending_count(), 0)
             self.assertEqual(state.project.vignette_count, 1)
             self.assertEqual(state.manuscript_status, "1 LLM vignettes")
+
+    def test_segment_prompt_only_confirmation_can_be_canceled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            project_data.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project_data, folder)
+            (folder / "input.txt").write_text("Chapter 1\n\nOld scene.", encoding="utf-8")
+            chapter_path = get_chapter_path(folder, 1)
+            save_vignettes(
+                [Vignette(id="v001", chapter=1, index=1, source_text="Old scene.", image_prompt="saved prompt")],
+                chapter_path,
+            )
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+
+            self.assertFalse(state.request_resegment_current_chapter(start_worker=False))
+            self.assertTrue(state.show_resegment_confirmation)
+            self.assertEqual(state.resegment_confirmation_reasons, ["saved scene prompts or summaries"])
+
+            state.cancel_resegment_confirmation()
+
+            self.assertFalse(state.show_resegment_confirmation)
+            self.assertTrue((chapter_path / "vignettes.json").exists())
+            self.assertEqual(state.project.vignette_count, 1)
+            self.assertEqual(state.status, "segment canceled")
+
+    def test_segment_without_prompt_or_image_skips_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            project_data.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project_data, folder)
+            (folder / "input.txt").write_text("Chapter 1\n\nUnprepared scene.", encoding="utf-8")
+            chapter_path = get_chapter_path(folder, 1)
+            save_vignettes(
+                [Vignette(id="v001", chapter=1, index=1, source_text="Unprepared scene.", image_prompt="")],
+                chapter_path,
+            )
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+            vignette = state.project.vignettes[0]
+            vignette.image_prompt = ""
+            vignette.blurb = PENDING_SCENE_BLURB
+
+            self.assertTrue(state.request_resegment_current_chapter(start_worker=False))
+
+            self.assertFalse(state.show_resegment_confirmation)
+            self.assertFalse((chapter_path / "vignettes.json").exists())
+            self.assertEqual(state.project.vignettes, [])
+            self.assertEqual(state.generation_worker.pending_count(), 1)
 
     def test_resegment_does_not_start_text_prep_or_image_generation(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -3703,12 +3946,17 @@ class AppStateTests(unittest.TestCase):
                 state.select_image_quality_preset("low")
                 self.assertEqual(state.model_image_quality_key, "low")
                 self.assertEqual(state.model_image_key, "flux2-klein-4b-int8")
+                self.assertEqual(state.model_image_backend, SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND)
+                self.assertEqual(state.model_llm_key, "flux2-qwen3-4b-shared-int8")
+                self.assertEqual(state.model_llm_backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
+                self.assertEqual(state.model_llm_n_ctx, 4096)
                 self.assertTrue(state.apply_model_settings())
                 saved = load_global_config()
 
-                self.assertEqual(saved.image_backend.type, "flux2_klein_4b_int8_local")
+                self.assertEqual(saved.image_backend.type, SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND)
                 self.assertEqual(saved.image_backend.model_path, "~/.napkin-art/models/flux2-klein-4b-int8")
                 self.assertEqual(saved.image_backend.transformer_path, "~/.napkin-art/models/flux2-klein-4b-components")
+                self.assertEqual(saved.llm.model_path, "~/.napkin-art/models/flux2-klein-4b-int8")
                 self.assertEqual(state.backend_label, "Low quality")
 
                 state.select_image_quality_preset("high")

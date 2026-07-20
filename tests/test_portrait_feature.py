@@ -377,8 +377,8 @@ class PortraitFeatureTests(unittest.TestCase):
 
         request = backend.requests[0]
         self.assertEqual(request.reference_image_paths, [reference])
-        self.assertIn("Reference image 1 depicts Elena", request.prompt)
-        self.assertIn("facial makeup", request.prompt)
+        self.assertIn("Use reference image 1 for Elena as facial identity only", request.prompt)
+        self.assertNotIn("depicts Elena", request.prompt)
 
     def test_generation_rejects_silent_identity_fallback_on_non_flux2_backend(self) -> None:
         config = GlobalConfig(image_backend=ImageBackendConfig(type="sd_local", model_path="unused"))

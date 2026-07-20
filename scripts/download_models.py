@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     ImageBackendConfig,
@@ -666,7 +667,10 @@ def main() -> int:
     image_path = default_image_path(home, args.image_backend)
     flux_transformer_path: Path | None = default_flux_transformer_path(home) if args.image_backend == "flux" else None
     skip_image = args.skip_image or args.skip_sd
-    shared_qwen_pipeline = args.image_backend == "flux2-klein-base-shared-qwen"
+    shared_qwen_pipeline = args.image_backend in {
+        "flux2-klein-base-shared-qwen",
+        "flux2-klein-4b-int8",
+    }
 
     try:
         if not args.skip_llm and not shared_qwen_pipeline:
@@ -769,7 +773,7 @@ def main() -> int:
             "flux2-klein-fp8": "flux2_klein_fp8_local",
             "flux2-klein-kv-fp8": "flux2_klein_kv_fp8_local",
             "flux2-klein-qint8": "flux2_klein_qint8_local",
-            "flux2-klein-4b-int8": "flux2_klein_4b_int8_local",
+            "flux2-klein-4b-int8": SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
             "illustrious-xl-v2": "sdxl_local",
         }[args.image_backend]
         config.image_backend = ImageBackendConfig(
@@ -786,12 +790,15 @@ def main() -> int:
             else None,
         )
         if shared_qwen_pipeline:
-            if flux_transformer_path is None:
-                raise RuntimeError("Shared Qwen pipeline did not resolve its FLUX.2 component folder.")
+            qwen_component_path = (
+                image_path if args.image_backend == "flux2-klein-4b-int8" else flux_transformer_path
+            )
+            if qwen_component_path is None:
+                raise RuntimeError("Shared Qwen pipeline did not resolve its FLUX.2 Qwen component folder.")
             config.llm = LlmConfig(
                 backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
-                model_path=str(flux_transformer_path),
-                n_ctx=8192,
+                model_path=str(qwen_component_path),
+                n_ctx=4096 if args.image_backend == "flux2-klein-4b-int8" else 16384,
                 n_gpu_layers=-1,
             )
     save_global_config(config)
