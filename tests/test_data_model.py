@@ -75,6 +75,7 @@ from models.config import (
     IMAGE_MODEL_PRESETS,
     IMAGE_QUALITY_PRESETS,
     LLM_MODEL_PRESETS,
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     GlobalConfig,
@@ -486,6 +487,7 @@ class DataModelTests(unittest.TestCase):
         self.assertEqual(backend_lora_family("flux2_klein_kv_fp8_local"), "flux2_klein")
         self.assertEqual(backend_lora_family("flux2_klein_qint8_local"), "flux2_klein")
         self.assertEqual(backend_lora_family("flux2_klein_4b_int8_local"), "flux2_klein")
+        self.assertEqual(backend_lora_family(SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND), "flux2_klein")
 
     def test_lora_registration_requires_safetensors_and_hashes_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -830,7 +832,7 @@ class DataModelTests(unittest.TestCase):
             try:
                 default_config = load_global_config()
                 self.assertEqual(default_config.llm.backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
-                self.assertEqual(default_config.llm.n_ctx, 8192)
+                self.assertEqual(default_config.llm.n_ctx, 16384)
                 self.assertEqual(default_config.image_backend.type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
                 self.assertTrue(uses_shared_flux2_qwen(default_config.llm, default_config.image_backend))
                 self.assertEqual(default_config.ui.text_scale, 1.0)
@@ -897,6 +899,17 @@ class DataModelTests(unittest.TestCase):
         self.assertEqual(llm_preset.backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
         self.assertEqual(image_preset.backend_type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
         self.assertIn("base-9b-fp8", image_preset.model_path)
+        self.assertTrue(uses_shared_flux2_qwen(llm_preset.to_config(), image_preset.to_config()))
+
+    def test_low_quality_pairs_distilled_4b_with_its_int8_qwen(self) -> None:
+        low = next(preset for preset in IMAGE_QUALITY_PRESETS if preset.key == "low")
+        image_preset = get_image_model_preset(low.model_preset_key)
+        llm_preset = next(preset for preset in LLM_MODEL_PRESETS if preset.key == "flux2-qwen3-4b-shared-int8")
+
+        self.assertIsNotNone(image_preset)
+        self.assertEqual(image_preset.backend_type, SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND)
+        self.assertEqual(llm_preset.n_ctx, 4096)
+        self.assertEqual(llm_preset.model_path, image_preset.model_path)
         self.assertTrue(uses_shared_flux2_qwen(llm_preset.to_config(), image_preset.to_config()))
 
     def test_shared_qwen_pair_rejects_different_component_paths(self) -> None:

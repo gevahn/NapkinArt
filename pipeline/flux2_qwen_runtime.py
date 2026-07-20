@@ -160,7 +160,7 @@ def _synchronize_decoder_layers_on_rocm(model: object, torch: object) -> int:
 
 
 class SharedFlux2QwenRuntime:
-    """One resident Qwen3 instance shared by text tasks and FLUX conditioning."""
+    """One resident native-FP8 or Quanto-INT8 Qwen3 shared by text and FLUX."""
 
     def __init__(self, component_path: Path | str) -> None:
         self.component_path = _component_path(component_path)
@@ -198,11 +198,17 @@ class SharedFlux2QwenRuntime:
         )
         missing = [str(path) for path in required if not path.is_file()]
         if missing:
+            backend_hint = (
+                "flux2-klein-4b-int8"
+                if self.quanto_prequantized
+                or (self.component_path / "text_encoder" / "quanto_qmap.json").is_file()
+                else "flux2-klein-base-shared-qwen"
+            )
             raise FileNotFoundError(
                 "Shared FLUX.2 Qwen component folder is incomplete; missing "
                 + ", ".join(missing)
                 + ". Run `python scripts/download_models.py --skip-llm "
-                "--image-backend flux2-klein-base-shared-qwen`."
+                f"--image-backend {backend_hint}`."
             )
 
     def load(self) -> None:

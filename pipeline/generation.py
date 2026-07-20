@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-import re
 import shutil
 import threading
 import uuid
@@ -10,6 +9,7 @@ from typing import Callable
 
 from bible.project import GENERIC_NEGATIVE_PROMPT
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     GlobalConfig,
     ImageBackendConfig,
@@ -33,21 +33,9 @@ FLUX_BACKEND_TYPES = {
     "flux2_klein_kv_fp8_local",
     "flux2_klein_qint8_local",
     "flux2_klein_4b_int8_local",
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
 }
 FLUX_REFERENCE_BACKEND_TYPES = FLUX_BACKEND_TYPES - {"flux_local"}
-
-FLUX_HUMAN_ANATOMY_PROMPT = (
-    "Render exactly the described number of people as distinct complete bodies with coherent human anatomy. "
-    "Keep every limb correctly connected to its owner, bend every visible joint naturally, and preserve the described "
-    "pose, handedness, action, gaze, and weight-bearing support. Make every visible hand meet its intended person, "
-    "surface, or prop with clear physically plausible contact."
-)
-
-HUMAN_SCENE_MARKERS = re.compile(
-    r"\b(man|men|woman|women|person|people|girl|boy|child|children|adult|couple|wife|husband|"
-    r"mother|father|body|bodies|face|faces|hand|hands|arm|arms|leg|legs|gaze|posture|his|her)\b",
-    flags=re.IGNORECASE,
-)
 
 _CACHED_BACKEND: ImageBackend | None = None
 _CACHED_SIGNATURE: tuple[str, str, str, str, str] | None = None
@@ -143,7 +131,8 @@ def _make_backend(config: ImageBackendConfig) -> ImageBackend:
         "'flux_local', 'flux2_klein_local', 'flux2_klein_base_local', "
         "'flux2_klein_base_shared_qwen_local', 'flux2_klein_layerwise_fp8_local', "
         "'flux2_klein_fp8_local', "
-        "'flux2_klein_kv_fp8_local', 'flux2_klein_qint8_local', or 'flux2_klein_4b_int8_local'. "
+        "'flux2_klein_kv_fp8_local', 'flux2_klein_qint8_local', 'flux2_klein_4b_int8_local', or "
+        f"'{SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND}'. "
         f"Run `python scripts/download_models.py` or edit {global_config_path()}."
     )
 
@@ -195,7 +184,7 @@ def _temp_output_path(output_path: Path) -> Path:
 
 
 def _default_cfg_scale(backend_type: str, is_flux: bool) -> float:
-    if backend_type == "flux2_klein_4b_int8_local":
+    if backend_type in {"flux2_klein_4b_int8_local", SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND}:
         return 0.0
     if backend_type in {"flux2_klein_base_local", SHARED_FLUX2_QWEN_IMAGE_BACKEND}:
         return 5.0
@@ -221,32 +210,30 @@ def combine_negative_prompts(*prompts: str) -> str:
 
 
 def effective_prompt_for_backend(prompt: str, backend_type: str, *, has_people: bool = False) -> str:
-    """Add affirmative anatomy constraints where FLUX cannot consume negative-prompt text."""
-    cleaned = " ".join(str(prompt or "").split()).strip()
-    if "identity reference portrait" in cleaned.lower():
-        return cleaned
-    if backend_type not in FLUX_BACKEND_TYPES or not (has_people or HUMAN_SCENE_MARKERS.search(cleaned)):
-        return cleaned
-    if "correctly connected to its owner" in cleaned.lower() or "correctly connected limbs" in cleaned.lower():
-        return cleaned
-    separator = " " if cleaned.endswith((".", "!", "?")) else ". "
-    return f"{cleaned}{separator}{FLUX_HUMAN_ANATOMY_PROMPT}"
+    """Normalize the prompt without adding backend-wide scene content."""
+    return " ".join(str(prompt or "").split()).strip()
 
 
 def prompt_with_identity_references(prompt: str, labels: list[str]) -> str:
     """Tell FLUX.2 which recurring identity each ordered reference image represents."""
     cleaned = " ".join(str(prompt or "").split()).strip()
-    usable_labels = [" ".join(str(label).split()).strip() for label in labels if str(label).strip()]
+    usable_labels: list[str] = []
+    seen: set[str] = set()
+    for label in labels:
+        normalized = " ".join(str(label).split()).strip()
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            usable_labels.append(normalized)
+            seen.add(key)
     if not usable_labels:
         return cleaned
-    anchors = " ".join(
-        f"Reference image {index} depicts {label}."
+    anchors = "; ".join(
+        f"image {index} for {label}"
         for index, label in enumerate(usable_labels, start=1)
     )
     return (
-        f"{cleaned} {anchors} Preserve each referenced character's facial identity, face shape, hair, "
-        "facial makeup, scars, freckles, and other distinctive facial traits while adapting expression, pose, "
-        "clothing, lighting, and camera angle to the described scene."
+        f"{cleaned} Use reference {anchors} as facial identity only; follow the scene's described expression, pose, "
+        "clothing, lighting, and camera."
     ).strip()
 
 

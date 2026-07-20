@@ -43,26 +43,45 @@ launch, and shutdown is the normal model-unload boundary.
 The Base workflow favors image quality and LoRA/LoKR fidelity. Projects use CFG,
 25 denoising steps by default (up to 50), resolutions up to roughly 2 megapixels,
 and a ComfyUI-compatible `res_multistep` sampler by default; Flow-match Euler is
-also available. Shared-Qwen text generation uses an 8192-token context, a
-reusable HIP/CUDA graph, and a bucketed static KV cache. Independent scene blurbs,
+also available. High uses a 16384-token context so typical chapters can be
+segmented in one chapter-wide pass; Low remains capped at 4096 tokens.
+Shared-Qwen text generation uses a reusable HIP/CUDA graph and a bucketed static
+KV cache. Independent scene blurbs,
 image prompts, and animation prompts can decode in parallel batches of up to
-eight. Set `NAPKIN_ART_QWEN_CUDAGRAPH=0` before launch only to diagnose the eager
-Transformers decode path.
+eight on High and four on Low. Set `NAPKIN_ART_QWEN_CUDAGRAPH=0` before launch
+only to diagnose the eager Transformers decode path.
 
 The recommended target is a 32 GB-class GPU. Large text contexts, batch decode,
 and high-resolution image generation increase the working set, so lower-memory
 GPUs can still cross into system-memory spill.
 
-For a smaller, faster-to-download setup, use
-[Qwen2.5 3B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF)
-and [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)
-with [int8 transformer weights](https://huggingface.co/aydin99/FLUX.2-klein-4B-int8):
+For 12-16 GB consumer GPUs, Low uses the same resident architecture with
+[FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) and
+[INT8 transformer and Qwen3 weights](https://huggingface.co/aydin99/FLUX.2-klein-4B-int8):
 
 ```powershell
 & "$HOME\.napkin-art\env\Scripts\python.exe" .\scripts\download_models.py `
-  --llm qwen2.5-3b-q4_k_m-gpu `
+  --skip-llm `
   --image-backend flux2-klein-4b-int8
 ```
+
+The quantized transformer, matching Qwen3 encoder, and VAE total about 8.3 GB of
+weights. That is not the peak VRAM requirement: Qwen's KV cache, FLUX and VAE
+activations, reference images, LoRAs, and the GPU allocator also need headroom.
+Napkin Art limits this pair to a 4096-token text context and batches up to four
+scenes.
+
+Practical starting limits for Low are:
+
+| GPU VRAM | Starting resolution | Expected limits |
+| --- | --- | --- |
+| 16 GB | 768 x 768 to 1024 x 1024 | Comfortable target for the resident pair; larger outputs remain workload-dependent. |
+| 12 GB | 512 x 512, cautiously up to 768 x 768 | Tight headroom; avoid roughly 2-megapixel outputs, large reference sets, and heavy adapter combinations. |
+
+These are operating guidelines, not hard guarantees across GPU drivers. If GPU
+memory spills into shared system memory, generation can become dramatically
+slower even when it does not fail outright. The roughly 2-megapixel option is a
+High/32 GB-class expectation, not a Low/12 GB target.
 
 The downloader stores weights under `~/.napkin-art/models` and writes the selected
 paths to `~/.napkin-art/models.json`. Napkin Art is not locked to these recommendations:
@@ -79,7 +98,9 @@ download details.
 
 ## What it does
 
-- Breaks long-form text into editable visual moments.
+- Detects explicit chapter headings and splits markerless manuscripts near
+  paragraph boundaries using the resident model's tokenizer and context budget.
+- Breaks each chapter into editable visual moments.
 - Builds a reusable story bible for characters, locations, and world details.
 - Generates and versions preview images without sending project text to a
   hosted Napkin Art service.

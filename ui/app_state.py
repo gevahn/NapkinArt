@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bible.bible import Bible, load_bible
-from bible.chapter_detection import detect_chapter_entries
+from bible.chapter_detection import FALLBACK_CHAPTER_CONTEXT_FRACTION, detect_chapter_entries
 from bible.project import (
     DEFAULT_TARGET_VIGNETTES_PER_CHAPTER,
     ImageGenSettings,
@@ -158,22 +158,49 @@ def _auto_chapter_entries(project_folder: Path, project: object, input_text: str
     if isinstance(illustrate_options, dict) and illustrate_options.get("chapter_detection", "auto") != "auto":
         return []
 
-    detected = detect_chapter_entries(input_text)
+    token_offsets = None
+    target_tokens = None
+    try:
+        from pipeline.llm import cached_text_llm, text_llm_cache_is_loaded
+        from pipeline.model_lifecycle import runtime_config
+
+        llm_config = runtime_config().llm
+        if text_llm_cache_is_loaded(llm_config):
+            resident_llm = cached_text_llm(llm_config)
+            token_offsets = resident_llm.token_offsets
+            target_tokens = max(1024, int(llm_config.n_ctx * FALLBACK_CHAPTER_CONTEXT_FRACTION))
+    except Exception:
+        token_offsets = None
+        target_tokens = None
+
+    detected = detect_chapter_entries(
+        input_text,
+        token_offsets=token_offsets,
+        target_tokens=target_tokens,
+    )
     if not detected:
         return []
 
+    configured_entries = [
+        entry
+        for entry in (getattr(project, "chapter_map", []) or [])
+        if isinstance(entry, dict)
+    ]
+    if configured_entries and all(str(entry.get("source", "")).startswith("auto-") for entry in detected):
+        return sorted(configured_entries, key=lambda entry: _chapter_num(entry, 1))
+
     configured = {
         _chapter_num(entry, index + 1): entry
-        for index, entry in enumerate(getattr(project, "chapter_map", []) or [])
-        if isinstance(entry, dict)
+        for index, entry in enumerate(configured_entries)
     }
     entries: list[dict[str, object]] = []
     for detected_entry in detected:
         chapter_num = int(detected_entry["chapter"])
         merged = dict(detected_entry)
         if chapter_num in configured:
+            length_based = str(merged.get("source", "")).startswith("auto-")
             for key, value in configured[chapter_num].items():
-                if key not in {"chapter", "title", "folder"}:
+                if key not in {"chapter", "title", "folder"} or length_based:
                     merged[key] = value
         entries.append(merged)
     return entries
@@ -285,12 +312,18 @@ def segment_chapter_passages(
     is_storyboard: bool = False,
     use_llm: bool = True,
     target_count: int | None = None,
+    illustration_directions: str = "",
 ) -> VignetteSegmentationResult:
     if is_storyboard:
         passages = storyboard_passages_for_scene(chapter_text)
         return VignetteSegmentationResult(_drop_title_passage(passages, chapter_title), source="screenplay")
 
-    result = segment_passages(chapter_text, use_llm=use_llm, target_count=target_count)
+    result = segment_passages(
+        chapter_text,
+        use_llm=use_llm,
+        target_count=target_count,
+        illustration_directions=illustration_directions,
+    )
     passages = _drop_title_passage(result.passages, chapter_title)
     if passages:
         return VignetteSegmentationResult(passages, source=result.source, note=result.note)
@@ -532,6 +565,7 @@ def load_project_view(
                 is_storyboard=is_storyboard,
                 use_llm=use_llm,
                 target_count=target_vignettes_per_chapter(project),
+                illustration_directions=project.illustration_directions,
             )
             passages = segmentation.passages
             if passages:

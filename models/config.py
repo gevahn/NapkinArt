@@ -9,6 +9,10 @@ from typing import Any
 
 SHARED_FLUX2_QWEN_LLM_BACKEND = "flux2_qwen_shared"
 SHARED_FLUX2_QWEN_IMAGE_BACKEND = "flux2_klein_base_shared_qwen_local"
+SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND = "flux2_klein_4b_int8_shared_qwen_local"
+SHARED_FLUX2_QWEN_IMAGE_BACKENDS = frozenset(
+    {SHARED_FLUX2_QWEN_IMAGE_BACKEND, SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND}
+)
 DEFAULT_LLM_MODEL_PATH = "~/.napkin-art/models/flux2-klein-9b"
 DEFAULT_IMAGE_MODEL_PATH = "~/.napkin-art/models/flux2-klein-base-9b-fp8"
 DEFAULT_IMAGE_COMPONENT_PATH = "~/.napkin-art/models/flux2-klein-9b"
@@ -145,7 +149,15 @@ LLM_MODEL_PRESETS: tuple[LlmModelPreset, ...] = (
         label="FLUX.2 Qwen3 8B native FP8 shared",
         backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
         model_path="~/.napkin-art/models/flux2-klein-9b",
-        n_ctx=8192,
+        n_ctx=16384,
+        n_gpu_layers=-1,
+    ),
+    LlmModelPreset(
+        key="flux2-qwen3-4b-shared-int8",
+        label="FLUX.2 Qwen3 4B Quanto INT8 shared",
+        backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+        model_path="~/.napkin-art/models/flux2-klein-4b-int8",
+        n_ctx=4096,
         n_gpu_layers=-1,
     ),
     LlmModelPreset(
@@ -263,8 +275,8 @@ IMAGE_MODEL_PRESETS: tuple[ImageModelPreset, ...] = (
     ),
     ImageModelPreset(
         key="flux2-klein-4b-int8",
-        label="FLUX.2 Klein 4B int8 all components",
-        backend_type="flux2_klein_4b_int8_local",
+        label="FLUX.2 Klein 4B INT8 + shared Qwen INT8",
+        backend_type=SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
         model_path="~/.napkin-art/models/flux2-klein-4b-int8",
         transformer_path="~/.napkin-art/models/flux2-klein-4b-components",
     ),
@@ -300,7 +312,7 @@ IMAGE_QUALITY_PRESETS: tuple[ImageQualityPreset, ...] = (
         key="low",
         label="Low",
         model_preset_key="flux2-klein-4b-int8",
-        description="Fast 4B int8 previews with low VRAM pressure.",
+        description="Resident distilled 4B INT8 and shared Qwen INT8 for 12-16 GB consumer GPUs.",
     ),
     ImageQualityPreset(
         key="high",
@@ -317,13 +329,23 @@ def _normalized_path(value: str | None) -> str:
     return str(Path(value).expanduser()).casefold()
 
 
+def shared_flux2_qwen_component_path(image_backend: ImageBackendConfig) -> str | None:
+    """Return the folder containing the Qwen instance shared by an image backend."""
+    if image_backend.type == SHARED_FLUX2_QWEN_IMAGE_BACKEND:
+        return image_backend.transformer_path
+    if image_backend.type == SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND:
+        return image_backend.model_path
+    return None
+
+
 def uses_shared_flux2_qwen(llm: LlmConfig, image_backend: ImageBackendConfig) -> bool:
     """Return whether both configs intentionally share one FLUX.2 Qwen runtime."""
+    component_path = shared_flux2_qwen_component_path(image_backend)
     return (
         llm.backend == SHARED_FLUX2_QWEN_LLM_BACKEND
-        and image_backend.type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
+        and image_backend.type in SHARED_FLUX2_QWEN_IMAGE_BACKENDS
         and bool(llm.model_path)
-        and _normalized_path(llm.model_path) == _normalized_path(image_backend.transformer_path)
+        and _normalized_path(llm.model_path) == _normalized_path(component_path)
     )
 
 
@@ -381,7 +403,7 @@ def default_shared_llm_config() -> LlmConfig:
     return LlmConfig(
         backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
         model_path=DEFAULT_LLM_MODEL_PATH,
-        n_ctx=8192,
+        n_ctx=16384,
         n_gpu_layers=-1,
     )
 

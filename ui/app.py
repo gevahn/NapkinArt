@@ -109,6 +109,9 @@ STARTUP_STAGE_WINDOWS: dict[str, tuple[float, float, float]] = {
     "combined_start": (0.03, 0.06, 1.0),
     "shared_qwen_load": (0.06, 0.24, 18.0),
     "transformer_load_single_file": (0.24, 0.82, 45.0),
+    "transformer_load_prequantized_fp8": (0.24, 0.82, 45.0),
+    "quant_transformer_load": (0.06, 0.45, 28.0),
+    "quant_transformer_to_cuda": (0.45, 0.52, 6.0),
     "vae_load": (0.82, 0.91, 8.0),
     "scheduler_load": (0.91, 0.94, 2.0),
     "pipeline_assemble": (0.94, 0.98, 3.0),
@@ -197,6 +200,7 @@ class ChapterSegmentationJob:
     is_storyboard: bool = False
     use_llm: bool = True
     target_count: int | None = None
+    illustration_directions: str = ""
     generation_epoch: int = 0
     manuscript_text: str | None = None
     show_cover_page_on_success: bool = False
@@ -307,8 +311,8 @@ class AppState:
     pending_sanity_use_llm: bool | None = None
     pending_sanity_preserve_prompt: bool | None = None
     sanity_acknowledged: bool = False
-    show_segment_warning: bool = False
-    segment_warning_reasons: list[str] = field(default_factory=list)
+    show_resegment_confirmation: bool = False
+    resegment_confirmation_reasons: list[str] = field(default_factory=list)
     show_reparse_confirmation: bool = False
     manuscript_draft: str = ""
     manuscript_status: str = ""
@@ -374,6 +378,16 @@ class AppState:
             self._prepare_project_on_load()
 
     def current_vignette(self) -> VignetteView:
+        if not self.project.vignettes:
+            return VignetteView(
+                index=0,
+                source_text="",
+                blurb=PENDING_SCENE_BLURB,
+                image_prompt="",
+                status="segmenting" if self._chapter_segmentation_is_running() else "pending",
+                dirty=False,
+                locked=False,
+            )
         return self.project.vignettes[self.selected_passage]
 
     def load_ui_settings(self) -> None:
@@ -434,6 +448,8 @@ class AppState:
             return "FLUX.2 Klein qint8"
         if backend_type == "flux2_klein_4b_int8_local":
             return "FLUX.2 Klein 4B int8"
+        if backend_type == "flux2_klein_4b_int8_shared_qwen_local":
+            return "FLUX.2 Klein 4B INT8 + shared Qwen"
         if backend_type == "sd_local":
             return "SD local"
         if backend_type == "sdxl_local":
@@ -466,6 +482,10 @@ class AppState:
 
     def _active_chapter(self) -> ChapterView | None:
         return self._chapter_by_num(self.project.chapter_num)
+
+    def _chapter_segmentation_is_running(self, chapter_num: int | None = None) -> bool:
+        target_chapter = chapter_num or self.project.chapter_num
+        return target_chapter in self.segment_task_chapters.values()
 
     def _chapter_path(self, chapter_num: int | None = None, chapter_folder: str | None = None) -> Path:
         chapter_num = chapter_num or self.project.chapter_num
@@ -1144,7 +1164,7 @@ class AppState:
     def _mark_chapter_needs_resegment(self, chapter: ChapterView) -> None:
         self.status = "chapter needs segment"
         self.manuscript_status = (
-            f"{chapter.vignette_count} saved scenes; click Segment to rebuild to "
+            f"{chapter.vignette_count} saved scenes; click Segment to rebuild around "
             f"{self.target_vignettes_per_chapter}"
         )
 
@@ -1168,6 +1188,7 @@ class AppState:
             is_storyboard=self.project.mode == "storyboard",
             use_llm=self.use_llm,
             target_count=self.target_vignettes_per_chapter,
+            illustration_directions=self.project.illustration_directions,
             generation_epoch=self.generation_epoch,
             manuscript_text=manuscript_text,
             show_cover_page_on_success=show_cover_page_on_success,
@@ -1767,6 +1788,7 @@ class AppState:
             is_storyboard=job.is_storyboard,
             use_llm=job.use_llm,
             target_count=job.target_count,
+            illustration_directions=job.illustration_directions,
         )
         return ChapterSegmentationResult(
             chapter_num=job.chapter_num,
@@ -2894,54 +2916,92 @@ class AppState:
             return f"{count} storyboard panels"
         return f"{count} fallback vignettes"
 
-    def _current_chapter_nonclean_reasons(self) -> list[str]:
-        reasons: list[str] = []
-        active, queued = self._queue_counts()
-        if active is not None or queued:
-            reasons.append("generation or text-prep work is queued/running")
-        if self.segment_task_chapters:
-            reasons.append("chapter segmentation is running")
-        if self.blurb_editing or self.prompt_editing or self.negative_prompt_editing:
-            reasons.append("an editor is open")
-        if self.blurb_pending or self.prompt_pending or self.negative_prompt_pending:
-            reasons.append("scene text edits are unsaved")
+    def _current_chapter_resegment_data_reasons(self) -> list[str]:
         chapter = self._active_chapter()
-        if chapter is not None:
-            if any(self._best_image_path(vignette) is not None or vignette.versions for vignette in chapter.vignettes):
-                reasons.append("generated images or saved versions exist")
-            if any(vignette.dirty for vignette in chapter.vignettes):
-                reasons.append("some vignettes are stale/dirty")
-            if any(vignette.locked for vignette in chapter.vignettes):
-                reasons.append("some vignettes are locked")
-            if any(vignette.status in {"queued", "generating", "failed"} for vignette in chapter.vignettes):
-                reasons.append("some vignettes are queued, generating, or failed")
-        if self.generation_error:
-            reasons.append("there is an active generation error")
+        if chapter is None:
+            return []
+
+        reasons: list[str] = []
+        has_saved_text = any(
+            vignette.image_prompt.strip()
+            or vignette.negative_prompt.strip()
+            or vignette.animation_prompt.strip()
+            or vignette.last_generated_prompt.strip()
+            or (vignette.blurb.strip() and vignette.blurb.strip() != PENDING_SCENE_BLURB)
+            for vignette in chapter.vignettes
+        )
+        if has_saved_text:
+            reasons.append("saved scene prompts or summaries")
+
+        has_image_metadata = any(
+            vignette.preview_path is not None
+            or vignette.image_path is not None
+            or vignette.animation_path is not None
+            or vignette.versions
+            for vignette in chapter.vignettes
+        )
+        images_dir = self._chapter_path(chapter.chapter, chapter.folder) / "images"
+        has_image_files = images_dir.exists() and any(path.is_file() for path in images_dir.rglob("*"))
+        if has_image_metadata or has_image_files:
+            reasons.append("generated images or saved versions")
         return reasons
 
-    def request_resegment_current_chapter(self) -> bool:
-        reasons = self._current_chapter_nonclean_reasons()
+    def request_resegment_current_chapter(self, *, start_worker: bool = True) -> bool:
+        reasons = self._current_chapter_resegment_data_reasons()
         if reasons:
-            self.segment_warning_reasons = reasons
-            self.show_segment_warning = True
-            self.status = "segment needs confirmation"
+            self.resegment_confirmation_reasons = reasons
+            self.show_resegment_confirmation = True
+            self.status = "confirm segment reset"
             return False
-        return self.resegment_current_chapter(force=True)
-
-    def cancel_resegment_warning(self) -> None:
-        self.show_segment_warning = False
-        self.segment_warning_reasons = []
-        self.status = "segment canceled"
+        return self.resegment_current_chapter(force=True, start_worker=start_worker)
 
     def confirm_resegment_current_chapter(self, *, start_worker: bool = True) -> bool:
-        self.show_segment_warning = False
-        self.segment_warning_reasons = []
+        self.show_resegment_confirmation = False
+        self.resegment_confirmation_reasons = []
         return self.resegment_current_chapter(force=True, start_worker=start_worker)
+
+    def cancel_resegment_confirmation(self) -> None:
+        self.show_resegment_confirmation = False
+        self.resegment_confirmation_reasons = []
+        self.status = "segment canceled"
 
     def _clear_current_chapter_generation_artifacts(self) -> None:
         images_dir = self._chapter_path() / "images"
         if images_dir.exists():
             shutil.rmtree(images_dir)
+
+    def _clear_chapter_scenes_for_segmentation(self, chapter: ChapterView) -> None:
+        chapter_path = self._chapter_path(chapter.chapter, chapter.folder)
+        (chapter_path / "vignettes.json").unlink(missing_ok=True)
+        chapter.passages = []
+        chapter.vignettes = []
+
+        if chapter.chapter != self.project.chapter_num:
+            return
+        self.project.passages = []
+        self.project.vignettes = []
+        self.project.vignette_count = 0
+        self.selected_passage = 0
+        self.prompt = ""
+        self.prompt_draft = ""
+        self.prompt_editing = False
+        self.prompt_pending = False
+        self.negative_prompt = ""
+        self.negative_prompt_draft = ""
+        self.negative_prompt_editing = False
+        self.negative_prompt_pending = False
+        self.blurb = PENDING_SCENE_BLURB
+        self.blurb_draft = self.blurb
+        self.blurb_editing = False
+        self.blurb_pending = False
+        self.viewing_version = None
+        self.viewing_version_blurb = ""
+        self.viewing_version_prompt = ""
+        self.viewing_version_negative_prompt = ""
+        self.generated_image_path = None
+        self.clear_texture()
+        self.clear_animation_texture()
+        self.preview_ready = False
 
     def _reset_chapter_to_passages(
         self,
@@ -3068,9 +3128,10 @@ class AppState:
         self._clear_generation_runtime_state()
         if clear_artifacts:
             self._clear_current_chapter_generation_artifacts()
+        self._clear_chapter_scenes_for_segmentation(chapter)
 
         self._submit_chapter_segmentation(chapter, priority=TaskPriority.IMMEDIATE)
-        target = f" to {self.target_vignettes_per_chapter} scenes" if self.project.mode != "storyboard" else ""
+        target = f", aiming for {self.target_vignettes_per_chapter} scenes" if self.project.mode != "storyboard" else ""
         self.manuscript_status = f"segmenting with LLM{target}"
         self.status = "segmenting chapter"
         if start_worker and self.generation_worker is not None:
@@ -3103,7 +3164,7 @@ class AppState:
             manuscript_text=text,
             show_cover_page_on_success=True,
         )
-        target = f" to {self.target_vignettes_per_chapter} scenes" if self.project.mode != "storyboard" else ""
+        target = f", aiming for {self.target_vignettes_per_chapter} scenes" if self.project.mode != "storyboard" else ""
         self.manuscript_status = f"segmenting with LLM{target}"
         self.status = "segmenting chapter"
         if start_worker and self.generation_worker is not None:
@@ -3908,22 +3969,42 @@ class AppState:
             self.model_error = f"Could not load model settings: {exc}"
             self.model_settings_loaded = True
 
-    def _select_shared_qwen_flux_pair(self) -> None:
+    def _select_shared_qwen_flux_pair(
+        self,
+        *,
+        llm_key: str | None = None,
+        image_key: str | None = None,
+    ) -> None:
         """Keep the resident Qwen and FLUX presets paired in model settings."""
         from models.config import (
             IMAGE_MODEL_PRESETS,
             IMAGE_QUALITY_PRESETS,
             LLM_MODEL_PRESETS,
-            SHARED_FLUX2_QWEN_IMAGE_BACKEND,
-            SHARED_FLUX2_QWEN_LLM_BACKEND,
+            uses_shared_flux2_qwen,
         )
 
-        llm_preset = next(
-            preset for preset in LLM_MODEL_PRESETS if preset.backend == SHARED_FLUX2_QWEN_LLM_BACKEND
-        )
-        image_preset = next(
-            preset for preset in IMAGE_MODEL_PRESETS if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND
-        )
+        llm_preset = next((preset for preset in LLM_MODEL_PRESETS if preset.key == llm_key), None)
+        image_preset = next((preset for preset in IMAGE_MODEL_PRESETS if preset.key == image_key), None)
+        if image_preset is not None and llm_preset is None:
+            llm_preset = next(
+                (
+                    preset
+                    for preset in LLM_MODEL_PRESETS
+                    if uses_shared_flux2_qwen(preset.to_config(), image_preset.to_config())
+                ),
+                None,
+            )
+        if llm_preset is not None and image_preset is None:
+            image_preset = next(
+                (
+                    preset
+                    for preset in IMAGE_MODEL_PRESETS
+                    if uses_shared_flux2_qwen(llm_preset.to_config(), preset.to_config())
+                ),
+                None,
+            )
+        if llm_preset is None or image_preset is None:
+            raise ValueError("Shared Qwen and FLUX presets do not form a configured resident pair.")
         self.model_llm_key = llm_preset.key
         self.model_llm_backend = llm_preset.backend
         self.model_llm_path = llm_preset.model_path
@@ -3954,13 +4035,13 @@ class AppState:
             self.model_llm_n_ctx = preset.n_ctx
             self.model_llm_n_gpu_layers = preset.n_gpu_layers
             if preset.backend == SHARED_FLUX2_QWEN_LLM_BACKEND:
-                self._select_shared_qwen_flux_pair()
+                self._select_shared_qwen_flux_pair(llm_key=preset.key)
             self.model_status = f"Selected {preset.label}. Apply to use it."
             self.model_error = ""
             return
 
     def select_image_model_preset(self, key: str) -> None:
-        from models.config import IMAGE_MODEL_PRESETS, IMAGE_QUALITY_PRESETS, SHARED_FLUX2_QWEN_IMAGE_BACKEND
+        from models.config import IMAGE_MODEL_PRESETS, IMAGE_QUALITY_PRESETS, SHARED_FLUX2_QWEN_IMAGE_BACKENDS
 
         for preset in IMAGE_MODEL_PRESETS:
             if preset.key != key:
@@ -3974,14 +4055,14 @@ class AppState:
                 if quality.model_preset_key == preset.key:
                     self.model_image_quality_key = quality.key
                     break
-            if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND:
-                self._select_shared_qwen_flux_pair()
+            if preset.backend_type in SHARED_FLUX2_QWEN_IMAGE_BACKENDS:
+                self._select_shared_qwen_flux_pair(image_key=preset.key)
             self.model_status = f"Selected {preset.label}. Apply to use it."
             self.model_error = ""
             return
 
     def select_image_quality_preset(self, key: str) -> None:
-        from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKEND, get_image_model_preset, get_image_quality_preset
+        from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKENDS, get_image_model_preset, get_image_quality_preset
 
         quality = get_image_quality_preset(key)
         if quality is None:
@@ -3998,8 +4079,8 @@ class AppState:
         self.model_image_backend = preset.backend_type
         self.model_image_path = preset.model_path
         self.model_transformer_path = preset.transformer_path or ""
-        if preset.backend_type == SHARED_FLUX2_QWEN_IMAGE_BACKEND:
-            self._select_shared_qwen_flux_pair()
+        if preset.backend_type in SHARED_FLUX2_QWEN_IMAGE_BACKENDS:
+            self._select_shared_qwen_flux_pair(image_key=preset.key)
         self.model_status = f"Selected {quality.label} quality. Apply to use it."
         self.model_error = ""
 
@@ -4855,7 +4936,44 @@ def _world_setting_panel(state: AppState, width: float) -> None:
     changed = False
 
     imgui.text("World Setting")
-    imgui.text_disabled("Shared visual context for this project")
+    imgui.text_disabled("Shared visual context and illustration priorities for this project")
+    imgui.spacing()
+
+    imgui.text("Illustration direction")
+    imgui.same_line()
+    imgui.text_disabled("optional, project-wide")
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(
+            "Guides which source-grounded moments Segment prioritizes and how Parse frames scenes throughout this "
+            "project. It does not go directly to the image model or override the manuscript and Bible."
+        )
+    changed_directions, illustration_directions = imgui.input_text_multiline(
+        "##project_illustration_directions",
+        state.project.illustration_directions,
+        ImVec2(width, _multiline_editor_height(state.project.illustration_directions, 72.0)),
+    )
+    if changed_directions:
+        state.project.illustration_directions = illustration_directions
+    if imgui.is_item_deactivated_after_edit():
+        state.set_project_illustration_directions(state.project.illustration_directions)
+    imgui.text_disabled('Examples: "Focus on action" or "Focus on mood and setting."')
+    project_vignettes = [
+        vignette
+        for chapter in state.project.chapters
+        for vignette in chapter.vignettes
+    ] or list(state.project.vignettes)
+    project_directions = state.project.illustration_directions.strip()
+    if any(
+        not vignette.prompt_manual
+        and project_directions != vignette.last_applied_illustration_directions.strip()
+        for vignette in project_vignettes
+    ):
+        imgui.text_disabled(
+            "Run Parse to rewrite prompts; run Segment first if this direction should also reconsider scene boundaries."
+        )
+    if any(vignette.prompt_manual for vignette in project_vignettes):
+        imgui.text_disabled("Manual positive prompts remain unchanged.")
+    imgui.separator()
     imgui.spacing()
 
     edited, world.prose_card = _input_multiline_labeled("Prose card", world.prose_card, width, 104, "world_prose_card")
@@ -5459,41 +5577,6 @@ def _project_generation_settings_panel(state: AppState, width: float) -> None:
             "model evaluation. Euler is retained for direct comparison."
         )
 
-    imgui.spacing()
-    imgui.text("Illustration direction")
-    imgui.same_line()
-    imgui.text_disabled("optional, project-wide")
-    if imgui.is_item_hovered():
-        imgui.set_tooltip(
-            "Guides the text model's emphasis when Parse writes scenes throughout this project. It does not go "
-            "directly to the image model or override the manuscript and Bible."
-        )
-    changed_directions, illustration_directions = imgui.input_text_multiline(
-        "##project_illustration_directions",
-        state.project.illustration_directions,
-        ImVec2(width, _multiline_editor_height(state.project.illustration_directions, 72.0)),
-    )
-    if changed_directions:
-        state.project.illustration_directions = illustration_directions
-    if imgui.is_item_deactivated_after_edit():
-        state.set_project_illustration_directions(state.project.illustration_directions)
-    imgui.text_disabled('Examples: "Focus on action" or "Focus on mood and setting."')
-    project_vignettes = [
-        vignette
-        for chapter in state.project.chapters
-        for vignette in chapter.vignettes
-    ] or list(state.project.vignettes)
-    project_directions = state.project.illustration_directions.strip()
-    if any(
-        not vignette.prompt_manual
-        and project_directions != vignette.last_applied_illustration_directions.strip()
-        for vignette in project_vignettes
-    ):
-        imgui.text_disabled("Run Parse to rewrite generated scene prompts with this direction.")
-    if any(vignette.prompt_manual for vignette in project_vignettes):
-        imgui.text_disabled("Manual positive prompts remain unchanged.")
-
-
 def _settings_panel(state: AppState) -> None:
     imgui.text("Settings")
     imgui.separator()
@@ -5895,7 +5978,7 @@ def _workflow_bar(state: AppState, width: float) -> None:
         "workflow_segment",
         ImVec2(button_w, 28),
         llm_loaded,
-        "Split the current chapter into stable vignettes.",
+        "Clear the current chapter's scenes and rebuild stable vignettes.",
         "Text parser LLM",
     ):
         state.request_resegment_current_chapter()
@@ -5928,10 +6011,15 @@ def _text_pane(state: AppState, size: ImVec2) -> None:
     vignette_label = _vignette_label(state).lower()
     vignette_words = _vignette_word_count(state.current_vignette().source_text)
     word_label = "word" if vignette_words == 1 else "words"
-    imgui.text_disabled(
-        f"{state.project.chapter_title} - {vignette_label} {state.selected_passage + 1} of "
-        f"{state.project.vignette_count} - {vignette_words} {word_label}"
-    )
+    if state.project.vignettes:
+        imgui.text_disabled(
+            f"{state.project.chapter_title} - {vignette_label} {state.selected_passage + 1} of "
+            f"{state.project.vignette_count} - {vignette_words} {word_label}"
+        )
+    elif state._chapter_segmentation_is_running():
+        imgui.text_disabled(f"{state.project.chapter_title} - choosing new scene boundaries")
+    else:
+        imgui.text_disabled(f"{state.project.chapter_title} - no scenes")
     if state.project.chapter_count > 1:
         prev_label = "Sc-" if _is_storyboard_mode(state) else "Ch-"
         next_label = "Sc+" if _is_storyboard_mode(state) else "Ch+"
@@ -5951,7 +6039,7 @@ def _text_pane(state: AppState, size: ImVec2) -> None:
         state.regenerate_all_previews()
     imgui.same_line()
     if not _is_storyboard_mode(state):
-        imgui.set_next_item_width(58)
+        imgui.set_next_item_width(84)
         changed_target, next_target = imgui.input_int(
             "##target_vignettes_per_chapter",
             state.target_vignettes_per_chapter,
@@ -5961,18 +6049,29 @@ def _text_pane(state: AppState, size: ImVec2) -> None:
         if changed_target:
             state.set_target_vignettes_per_chapter(next_target)
         if imgui.is_item_hovered():
-            imgui.set_tooltip("Target number of vignettes for the chapter splitter.")
+            imgui.set_tooltip(
+                "Preferred vignette count for the chapter splitter. Segment aims near this number while preserving "
+                "coherent visual scenes."
+            )
         imgui.same_line()
         imgui.text_disabled("scenes/ch")
         imgui.same_line()
     if imgui.button("Segment##text_resegment_chapter", ImVec2(82, 28)):
         state.request_resegment_current_chapter()
     if imgui.is_item_hovered():
-        imgui.set_tooltip("Rebuild stable vignettes for this chapter with the local text model.")
+        imgui.set_tooltip("Clear this chapter's scenes and rebuild stable vignettes with the local text model.")
 
     imgui.separator()
     nav_h = 36.0
-    if state.show_overview:
+    if not state.project.vignettes:
+        body_height = max(220.0, imgui.get_content_region_avail().y - nav_h - 8.0)
+        imgui.begin_child("EmptyChapterFlow", ImVec2(size.x - 24, body_height), False)
+        if state._chapter_segmentation_is_running():
+            imgui.text_disabled("Existing scenes cleared. Segmenting chapter with the local text model...")
+        else:
+            imgui.text_disabled("No scenes are saved. Click Segment to try again.")
+        imgui.end_child()
+    elif state.show_overview:
         body_height = max(220.0, imgui.get_content_region_avail().y - nav_h - 8.0)
         _overview_grid(state, ImVec2(size.x - 24, body_height))
     else:
@@ -5980,7 +6079,8 @@ def _text_pane(state: AppState, size: ImVec2) -> None:
         _chapter_flow(state, ImVec2(size.x - 24, flow_height))
 
     imgui.separator()
-    _chapter_navigation_strip(state, max(260.0, size.x - 24.0))
+    if state.project.vignettes:
+        _chapter_navigation_strip(state, max(260.0, size.x - 24.0))
     imgui.end_child()
 
 
@@ -6045,6 +6145,13 @@ def _generation_progress(state: AppState) -> None:
         label = "Preparing previews" if active is None else state._progress_text(active)
     if queued:
         label += f" - {queued} queued"
+
+    if segmenting:
+        _draw_startup_spinner(7.0)
+        imgui.same_line()
+        imgui.text_disabled(label)
+        return
+
     imgui.text_disabled(label)
     width = max(120.0, imgui.get_content_region_avail().x)
     origin = imgui.get_cursor_screen_pos()
@@ -6055,7 +6162,7 @@ def _generation_progress(state: AppState) -> None:
         imgui.IM_COL32(48, 52, 54, 255),
         2.5,
     )
-    progress_fraction = state._progress_fraction(active) if active is not None and not segmenting else None
+    progress_fraction = state._progress_fraction(active) if active is not None else None
     if progress_fraction is not None:
         draw_list.add_rect_filled(
             origin,
@@ -6151,7 +6258,12 @@ def _status_value(value: str, max_chars: int = 72) -> str:
 
 def _current_state_pane(state: AppState, current: VignetteView, width: float, height: float) -> None:
     imgui.begin_child("CurrentStatePane", ImVec2(width, height), True)
-    vignette_state = current.status
+    has_scenes = bool(state.project.vignettes)
+    vignette_state = (
+        current.status
+        if has_scenes
+        else ("segmenting" if state._chapter_segmentation_is_running() else "empty")
+    )
     if current.locked:
         vignette_state += " locked"
     elif current.dirty:
@@ -6160,7 +6272,9 @@ def _current_state_pane(state: AppState, current: VignetteView, width: float, he
         vignette_state = "history"
 
     queue_text = state._queue_status_text()
-    if not state._best_image_path(current):
+    if not has_scenes:
+        image_text = "cleared"
+    elif not state._best_image_path(current):
         image_text = "not generated"
     elif current.current_version in current.versions:
         image_text = "saved"
@@ -6178,7 +6292,8 @@ def _current_state_pane(state: AppState, current: VignetteView, width: float, he
     _status_separator()
     _state_zone(_chapter_label(state), f"{state.project.chapter_index + 1}/{state.project.chapter_count}")
     _status_separator()
-    _state_zone(_vignette_label(state), f"{state.selected_passage + 1}/{state.project.vignette_count}")
+    vignette_position = f"{state.selected_passage + 1}/{state.project.vignette_count}" if has_scenes else "0/0"
+    _state_zone(_vignette_label(state), vignette_position)
     _status_separator()
     _state_zone("Status", vignette_state)
     _status_separator()
@@ -6224,26 +6339,29 @@ def _sanity_modal(state: AppState) -> None:
         imgui.end_popup()
 
 
-def _segment_warning_modal(state: AppState) -> None:
-    if state.show_segment_warning:
-        imgui.open_popup("Rebuild Chapter Segments")
-    if imgui.begin_popup_modal("Rebuild Chapter Segments", None, imgui.WindowFlags_.always_auto_resize.value)[0]:
-        imgui.text("This chapter is not in a clean state.")
+def _resegment_confirmation_modal(state: AppState) -> None:
+    if state.show_resegment_confirmation:
+        imgui.open_popup("Clear and Resegment Chapter")
+    if imgui.begin_popup_modal(
+        "Clear and Resegment Chapter",
+        None,
+        imgui.WindowFlags_.always_auto_resize.value,
+    )[0]:
+        imgui.text("This chapter already contains scene work.")
         imgui.separator()
         imgui.text_wrapped(
-            "Segment will clear queued work, generated images, saved image versions, and current vignette edits for this chapter. It will then rebuild the vignette list and restart text preparation."
+            "Segment will permanently clear the existing scenes and their prompts, generated images, and saved "
+            "versions before choosing new boundaries."
         )
-        if state.segment_warning_reasons:
-            imgui.spacing()
-            for reason in state.segment_warning_reasons[:6]:
-                imgui.bullet_text(reason)
+        for reason in state.resegment_confirmation_reasons:
+            imgui.bullet_text(reason)
         imgui.spacing()
-        if imgui.button("Rebuild", ImVec2(110, 32)):
+        if imgui.button("Clear & Segment", ImVec2(132, 32)):
             state.confirm_resegment_current_chapter()
             imgui.close_current_popup()
         imgui.same_line()
         if imgui.button("Cancel", ImVec2(96, 32)):
-            state.cancel_resegment_warning()
+            state.cancel_resegment_confirmation()
             imgui.close_current_popup()
         imgui.end_popup()
 
@@ -6316,6 +6434,17 @@ def _image_pane(state: AppState, size: ImVec2) -> None:
     _centered_text("Generated Image", inner_w)
     _version_nav(state, inner_w)
     _generation_progress(state)
+
+    if not state.project.vignettes:
+        imgui.spacing()
+        empty_label = (
+            "Waiting for new scene boundaries..."
+            if state._chapter_segmentation_is_running()
+            else "No scenes are available."
+        )
+        _centered_text(empty_label, inner_w)
+        imgui.end_child()
+        return
 
     blurb_h = 84.0 if main_h >= 560.0 else 70.0
     action_h = 42.0 if not browsing_history else 24.0
@@ -6565,6 +6694,7 @@ class NapkinArtRuntime:
     startup_model_error: str = ""
     startup_model_progress: ImageProgress | None = None
     startup_progress_updated_at: float = 0.0
+    startup_display_fraction: float = 0.0
     startup_project_folder: Path | None = None
     startup_models_started: bool = False
     startup_models_complete: bool = False
@@ -6581,8 +6711,6 @@ class NapkinArtRuntime:
     def _startup_stage_key(progress: ImageProgress | None) -> str:
         if progress is None:
             return "preparing"
-        if progress.current is not None and progress.total is not None and progress.current >= progress.total:
-            return "ready"
         if progress.detail in STARTUP_STAGE_WINDOWS:
             return progress.detail
         label = progress.label.casefold()
@@ -6601,11 +6729,17 @@ class NapkinArtRuntime:
             updated_at = self.startup_progress_updated_at
             complete = self.startup_models_complete
         if complete:
-            return 1.0
-        lower, upper, estimated_seconds = STARTUP_STAGE_WINDOWS[self._startup_stage_key(progress)]
-        elapsed = max(0.0, (time.monotonic() if now is None else now) - updated_at)
-        within_stage = min(0.90, (elapsed / max(0.1, estimated_seconds)) * 0.80)
-        return max(0.0, min(0.995, lower + (upper - lower) * within_stage))
+            candidate = 1.0
+        else:
+            lower, upper, estimated_seconds = STARTUP_STAGE_WINDOWS[self._startup_stage_key(progress)]
+            elapsed = max(0.0, (time.monotonic() if now is None else now) - updated_at)
+            within_stage = min(0.90, (elapsed / max(0.1, estimated_seconds)) * 0.80)
+            candidate = max(0.0, min(0.995, lower + (upper - lower) * within_stage))
+        with self.startup_lock:
+            self.startup_display_fraction = max(self.startup_display_fraction, candidate)
+            if not self.startup_models_complete:
+                self.startup_display_fraction = min(self.startup_display_fraction, 0.995)
+            return self.startup_display_fraction
 
     def preload_configured_models(self, progress_callback=None) -> bool:
         """Load the paired Qwen/FLUX pipeline before project work begins."""
@@ -6640,6 +6774,7 @@ class NapkinArtRuntime:
                 detail="The window will remain responsive while model weights are loaded.",
             )
             self.startup_progress_updated_at = time.monotonic()
+            self.startup_display_fraction = 0.0
 
         def run_preload() -> None:
             try:
@@ -6782,7 +6917,7 @@ def build_project_gui(state: AppState) -> None:
     imgui.end_child()
 
     _current_state_pane(state, state.current_vignette(), content.x, bottom_h)
-    _segment_warning_modal(state)
+    _resegment_confirmation_modal(state)
     _reparse_confirmation_modal(state)
     _sanity_modal(state)
     _cover_page_modal(state)

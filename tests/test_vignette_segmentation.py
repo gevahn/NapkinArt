@@ -48,7 +48,25 @@ class ChunkRangeLLM:
         self.prompts.append(prompt)
         self.max_tokens.append(max_tokens)
         indexes = [int(match.group(1)) for match in re.finditer(r"^(\d+)\. ", prompt, re.MULTILINE)]
-        return f'{{"vignettes":[{{"start":{indexes[0]},"end":{indexes[-1]},"reason":"chunk beat"}}]}}'
+        if "Candidate beats:" in prompt:
+            target_match = re.search(r"to approximately (\d+) final", prompt)
+            target = int(target_match.group(1)) if target_match is not None else len(indexes)
+            count = max(1, min(target, len(indexes)))
+            ends = [max(1, round(position * len(indexes) / count)) for position in range(1, count + 1)]
+            ends[-1] = indexes[-1]
+            return '{"ends":[' + ",".join(str(end) for end in ends) + "]}"
+        target_match = re.search(r"Aim for about (\d+) vignettes", prompt)
+        count = min(int(target_match.group(1)), len(indexes)) if target_match is not None else 1
+        end_positions = [max(1, round(position * len(indexes) / count)) for position in range(1, count + 1)]
+        end_positions[-1] = len(indexes)
+        start_position = 1
+        entries: list[str] = []
+        for end_position in end_positions:
+            entries.append(
+                f'{{"start":{indexes[start_position - 1]},"end":{indexes[end_position - 1]},"reason":"chunk beat"}}'
+            )
+            start_position = end_position + 1
+        return '{"vignettes":[' + ",".join(entries) + "]}"
 
 
 class FullContextLLM:
@@ -72,13 +90,41 @@ class FullContextLLM:
         ) + "]}"
 
 
+class UnderProducingLLM:
+    def __init__(self) -> None:
+        self.config = SimpleNamespace(n_ctx=8192)
+        self.prompts: list[str] = []
+
+    def complete(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+    ) -> str:
+        self.prompts.append(prompt)
+        indexes = [int(match.group(1)) for match in re.finditer(r"^(\d+)\. ", prompt, re.MULTILINE)]
+        if "Candidate beats:" in prompt:
+            return f'{{"ends":[{indexes[-1]}]}}'
+        return (
+            '{"vignettes":['
+            f'{{"start":{indexes[0]},"end":{indexes[-1]},"reason":"one oversized catch-all"}}'
+            "]}"
+        )
+
+
 class VignetteSegmentationTests(unittest.TestCase):
     def test_32k_llm_segments_complete_chapter_in_one_compact_boundary_call(self) -> None:
         text = " ".join(f"Sentence {index} shows a distinct narrative moment." for index in range(1, 121))
         units = text_units(text)
         llm = FullContextLLM([20, 65, len(units)])
 
-        result = segment_passages_with_llm(text, llm=llm, target_count=3)
+        result = segment_passages_with_llm(
+            text,
+            llm=llm,
+            target_count=3,
+            illustration_directions="Focus on consequential actions performed by Victor.",
+        )
 
         self.assertEqual(result.source, "llm")
         self.assertEqual(result.note, "single full-chapter context pass")
@@ -89,25 +135,90 @@ class VignetteSegmentationTests(unittest.TestCase):
         self.assertIn("Do not use evenly spaced endpoints", llm.prompts[0])
         self.assertIn("sitting or working in the same office", llm.prompts[0])
         self.assertIn("same subject + same central activity + same setting + same dramatic state", llm.prompts[0].lower())
-        self.assertIn("fewer entries than the maximum", llm.prompts[0])
+        self.assertIn("do not fall below 2 entries", llm.prompts[0])
+        self.assertIn("Choose approximately 3", llm.prompts[0])
+        self.assertIn("aiming closest to 3", llm.prompts[0])
+        self.assertIn("Optional project illustration direction", llm.prompts[0])
+        self.assertIn("consequential actions performed by Victor", llm.prompts[0])
+        self.assertIn("cannot invent, omit, reorder, or rewrite manuscript events", llm.prompts[0])
         self.assertLessEqual(llm.max_tokens[0], 512)
 
-    def test_full_chapter_accepts_fewer_distinct_vignettes_than_target(self) -> None:
+    def test_chunked_segmentation_receives_free_form_illustration_direction(self) -> None:
+        text = "The father waits. Victor opens the door. Victor runs into the storm. The room falls silent."
+        llm = FakeLLM(
+            '{"vignettes":['
+            '{"start":1,"end":2,"reason":"waiting and opening"},'
+            '{"start":3,"end":4,"reason":"departure and aftermath"}'
+            "]}"
+        )
+
+        result = segment_passages_with_llm(
+            text,
+            llm=llm,
+            illustration_directions="Showcase the physical consequences of Victor's choices.",
+        )
+
+        self.assertEqual(result.source, "llm")
+        self.assertIn("Showcase the physical consequences of Victor's choices.", llm.prompts[0])
+        self.assertIn("relative emphasis and vignette boundaries", llm.prompts[0])
+
+    def test_segmentation_omits_direction_block_when_project_has_none(self) -> None:
+        text = "The father waits. Victor opens the door."
+        llm = FakeLLM('{"vignettes":[{"start":1,"end":2,"reason":"one situation"}]}')
+
+        segment_passages_with_llm(text, llm=llm)
+
+        self.assertNotIn("Optional project illustration direction", llm.prompts[0])
+
+    def test_full_chapter_rejects_a_count_far_below_the_requested_density(self) -> None:
         text = " ".join(f"Sentence {index} continues one coherent visual situation." for index in range(1, 41))
         units = text_units(text)
         llm = FullContextLLM([20, len(units)])
 
         result = segment_passages_with_llm(text, llm=llm, target_count=6)
 
-        self.assertEqual(result.source, "llm")
-        self.assertEqual(len(result.passages), 2)
-        self.assertEqual(len(llm.prompts), 1)
+        self.assertEqual(result.source, "mixed")
+        self.assertEqual(len(result.passages), 6)
+        self.assertGreaterEqual(len(llm.prompts), 4)
+        self.assertIn("expected between 5 and 7", result.note)
 
     def test_full_chapter_endpoints_reject_budget_exhaustion_catch_all(self) -> None:
         with self.assertRaises(ValueError) as error:
             _ranges_from_endpoints({"ends": [*range(1, 20), 100]}, last_index=100, target_count=20)
 
         self.assertIn("catch-all final segment", str(error.exception))
+
+    def test_preferred_scene_count_allows_a_modest_semantic_tolerance(self) -> None:
+        accepted = _ranges_from_endpoints(
+            {"ends": [9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 100]},
+            last_index=100,
+            target_count=10,
+        )
+
+        self.assertEqual(len(accepted), 11)
+        with self.assertRaises(ValueError) as error:
+            _ranges_from_endpoints(
+                {"ends": [7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 100]},
+                last_index=100,
+                target_count=10,
+            )
+
+        self.assertIn("expected between 8 and 12", str(error.exception))
+
+    def test_requested_twenty_scenes_cannot_collapse_to_five_long_passages(self) -> None:
+        text = " ".join(
+            f"Sentence {index} shows a character crossing the room and beginning another visible action."
+            for index in range(1, 701)
+        )
+        llm = UnderProducingLLM()
+
+        result = segment_passages_with_llm(text, llm=llm, target_count=20)
+        passage_word_counts = [len(passage.split()) for passage in result.passages]
+
+        self.assertGreaterEqual(len(result.passages), 16)
+        self.assertLessEqual(len(result.passages), 24)
+        self.assertLess(max(passage_word_counts), 600)
+        self.assertTrue(any("CORRECTION REQUIRED" in prompt for prompt in llm.prompts))
 
     def test_full_chapter_segmentation_retries_rejected_catch_all(self) -> None:
         text = " ".join(f"Sentence {index} shows a distinct narrative moment." for index in range(1, 101))
@@ -175,7 +286,7 @@ class VignetteSegmentationTests(unittest.TestCase):
 
         self.assertEqual(result.source, "llm")
         self.assertGreater(len(llm.prompts), 1)
-        self.assertTrue(all(len(prompt.split()) < 1300 for prompt in llm.prompts))
+        self.assertTrue(all(len(prompt.split()) < 3300 for prompt in llm.prompts))
 
     def test_llm_segmentation_uses_ranges_without_rewriting_source(self) -> None:
         text = (
@@ -227,10 +338,10 @@ class VignetteSegmentationTests(unittest.TestCase):
         result = segment_passages_with_llm(text, llm=llm, target_count=2)
 
         self.assertEqual(len(result.passages), 2)
-        self.assertIn("Return at most 2 vignettes", llm.prompts[0])
+        self.assertIn("Aim for about 2 vignettes", llm.prompts[0])
         self.assertEqual(llm.max_tokens[0], 768)
 
-    def test_chunked_segmentation_does_not_inflate_meaningful_llm_ranges_to_target(self) -> None:
+    def test_chunked_segmentation_allows_meaningful_ranges_within_tolerance(self) -> None:
         text = "One waits. Two remains beside him. Three leaves. Four follows."
         llm = FakeLLM(
             '{"vignettes":['
@@ -239,7 +350,7 @@ class VignetteSegmentationTests(unittest.TestCase):
             "]}",
         )
 
-        result = segment_passages_with_llm(text, llm=llm, target_count=4)
+        result = segment_passages_with_llm(text, llm=llm, target_count=3)
 
         self.assertEqual(len(result.passages), 2)
         self.assertEqual(result.source, "llm")
@@ -250,7 +361,7 @@ class VignetteSegmentationTests(unittest.TestCase):
 
         result = segment_passages_with_llm(text, llm=llm, target_count=20)
 
-        self.assertEqual(len(result.passages), 1)
+        self.assertEqual(len(result.passages), 20)
         self.assertGreaterEqual(llm.max_tokens[0], 2048)
 
     def test_fallback_segmentation_can_target_scene_count(self) -> None:
@@ -262,15 +373,23 @@ class VignetteSegmentationTests(unittest.TestCase):
         self.assertLessEqual(len(passages), 3)
 
     def test_chunked_llm_segmentation_enforces_chapter_target_count(self) -> None:
-        text = " ".join(f"Sentence {index} shows a clear visual beat." for index in range(1, 90))
+        text = " ".join(f"Sentence {index} shows a clear visual beat." for index in range(1, 401))
         llm = ChunkRangeLLM()
 
-        result = segment_passages_with_llm(text, llm=llm, target_count=2)
+        result = segment_passages_with_llm(
+            text,
+            llm=llm,
+            target_count=2,
+            illustration_directions="Favor Victor's consequential actions.",
+        )
 
-        self.assertEqual(len(llm.prompts), 0)
+        self.assertGreaterEqual(len(llm.prompts), 2)
+        self.assertIn("Candidate beats:", llm.prompts[-1])
+        self.assertIn("Favor Victor's consequential actions.", llm.prompts[-1])
         self.assertEqual(len(result.passages), 2)
-        self.assertEqual(result.source, "targeted")
-        self.assertIn("pre-grouped large chapter into 2 target regions", result.note)
+        self.assertEqual(result.source, "llm")
+        self.assertIn("mapped", result.note)
+        self.assertIn("reduced candidate beats", result.note)
 
     def test_invalid_llm_ranges_fall_back_for_that_chunk(self) -> None:
         text = "One figure waits. Another arrives. They embrace."

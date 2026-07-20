@@ -81,6 +81,26 @@ class LlmTests(unittest.TestCase):
         self.assertIsNone(llm._model)
         self.assertIsNone(llm._tokenizer)
 
+    def test_resident_tokenizer_reports_offsets_without_model_inference(self) -> None:
+        class FakeEncoding:
+            offsets = [(0, 3), (4, 8)]
+
+        class FakeBackendTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> FakeEncoding:
+                self.call = (text, add_special_tokens)
+                return FakeEncoding()
+
+        backend = FakeBackendTokenizer()
+        tokenizer = type("Tokenizer", (), {"backend_tokenizer": backend})()
+        llm = LLM(LlmConfig(backend=SHARED_FLUX2_QWEN_LLM_BACKEND, model_path="shared-components"))
+        llm._model = object()
+        llm._tokenizer = tokenizer
+
+        offsets = llm.token_offsets("one four")
+
+        self.assertEqual(offsets, [(0, 3), (4, 8)])
+        self.assertEqual(backend.call, ("one four", False))
+
     def test_managed_shared_completion_performs_inference_without_loading(self) -> None:
         llm = LLM(
             LlmConfig(
@@ -263,6 +283,74 @@ class LlmTests(unittest.TestCase):
         self.assertEqual(llm._shared_qwen_runtime.trim_calls, 1)
         self.assertEqual(decoder.release_calls, 1)
         self.assertIsNone(llm._qwen_graph_decoder)
+
+    def test_low_context_shared_qwen_limits_parallel_batches_to_four(self) -> None:
+        import torch
+
+        class FakeBatch(dict[str, object]):
+            def to(self, _device: object) -> "FakeBatch":
+                return self
+
+        class FakeTokenizer:
+            eos_token_id = 0
+            padding_side = "right"
+
+            def apply_chat_template(self, messages: object, **_kwargs: object) -> str:
+                return str(messages)
+
+            def __call__(self, texts: list[str], **_kwargs: object) -> FakeBatch:
+                batch_size = len(texts)
+                return FakeBatch(
+                    input_ids=torch.ones((batch_size, 3), dtype=torch.long),
+                    attention_mask=torch.ones((batch_size, 3), dtype=torch.long),
+                )
+
+            def decode(self, tokens: object, skip_special_tokens: bool = True) -> str:
+                return str(int(tokens[0]))
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.parameter = torch.nn.Parameter(torch.ones(1))
+                self.generation_config = type("Generation", (), {"top_k": 20, "top_p": 0.95})()
+
+            def parameters(self):
+                return iter([self.parameter])
+
+        batch_sizes: list[int] = []
+
+        class FakeDecoder:
+            def __init__(self, _model: object, *, torch: object, context_length: int) -> None:
+                self.batch_size = 0
+
+            def generate_batch(self, input_ids: object, **_kwargs: object) -> list[object]:
+                self.batch_size = int(input_ids.shape[0])
+                batch_sizes.append(self.batch_size)
+                return [torch.tensor([index + 1]) for index in range(self.batch_size)]
+
+            def release(self) -> None:
+                pass
+
+        llm = LLM(
+            LlmConfig(
+                backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+                model_path="low-model",
+                n_ctx=4096,
+            )
+        )
+        llm._model = FakeModel()
+        llm._tokenizer = FakeTokenizer()
+        llm._device = "cuda"
+
+        with (
+            patch("pipeline.model_lifecycle.require_shared_pipeline_ready"),
+            patch("pipeline.model_lifecycle.shared_pipeline_is_managed", return_value=True),
+            patch("pipeline.qwen_cudagraph.QwenCUDAGraphDecoder", FakeDecoder),
+        ):
+            outputs = llm.complete_batch([f"scene {index}" for index in range(6)], max_tokens=4, temperature=0.0)
+
+        self.assertEqual(batch_sizes, [4, 2])
+        self.assertEqual(len(outputs), 6)
+        self.assertEqual(llm.last_completion_stats.max_tokens, 24)
 
     def test_extract_json_object_uses_first_valid_object(self) -> None:
         payload = extract_json_object('preface {"first": true} trailing {"second": true}')

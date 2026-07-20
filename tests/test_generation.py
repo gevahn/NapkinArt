@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from bible.project import GENERIC_NEGATIVE_PROMPT
 from models.config import (
+    SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_IMAGE_BACKEND,
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     GlobalConfig,
@@ -163,6 +164,34 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(getattr(request, "cfg_scale"), 5.0)
         self.assertEqual(getattr(request, "sampler"), "flow_match_euler")
         self.assertEqual(_FakeBackend.instances[0].generate_count, 1)
+
+    def test_generate_preview_keeps_low_int8_qwen_pair_resident(self) -> None:
+        config = GlobalConfig(
+            llm=LlmConfig(
+                backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
+                model_path="low-model",
+                n_ctx=4096,
+            ),
+            image_backend=ImageBackendConfig(
+                type=SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
+                model_path="low-model",
+                transformer_path="low-components",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "preview.png"
+            with (
+                patch("pipeline.generation.FluxLocalBackend", _FakeBackend),
+                patch("pipeline.generation.load_global_config", return_value=config),
+                patch("pipeline.llm.text_llm_cache_is_loaded", return_value=True),
+                patch("pipeline.llm.reset_text_llm_cache") as reset_text,
+            ):
+                generation.generate_preview_to_file("prompt", 1, output, steps=4)
+
+        reset_text.assert_not_called()
+        request = _FakeBackend.instances[0].requests[0]
+        self.assertEqual(_FakeBackend.instances[0].config.type, SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND)
+        self.assertEqual(getattr(request, "cfg_scale"), 0.0)
 
     def test_preload_shared_pipeline_warms_image_and_text_consumers(self) -> None:
         config = GlobalConfig(
@@ -371,7 +400,8 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(getattr(request, "steps"), 16)
         self.assertEqual(getattr(request, "cfg_scale"), 0.0)
 
-    def test_flux_human_scene_gets_affirmative_anatomy_constraints(self) -> None:
+    def test_flux_human_scene_does_not_get_generic_anatomy_boilerplate(self) -> None:
+        prompt = "A woman braces her left hand against a wall while her right arm hangs by her side."
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "preview.png"
             with (
@@ -382,16 +412,16 @@ class GenerationTests(unittest.TestCase):
                 ),
             ):
                 generation.generate_preview_to_file(
-                    "A woman braces her left hand against a wall while her right arm hangs by her side.",
+                    prompt,
                     1,
                     output,
                 )
 
         request = _FakeBackend.instances[0].requests[0]
         effective_prompt = getattr(request, "prompt")
-        self.assertIn("distinct complete bodies", effective_prompt)
-        self.assertIn("correctly connected to its owner", effective_prompt)
-        self.assertIn("physically plausible contact", effective_prompt)
+        self.assertEqual(effective_prompt, prompt)
+        self.assertNotIn("distinct complete bodies", effective_prompt)
+        self.assertNotIn("correctly connected to its owner", effective_prompt)
         self.assertEqual(getattr(request, "negative_prompt"), "")
 
     def test_affirmative_anatomy_constraints_do_not_change_sdxl_or_landscape_prompts(self) -> None:

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKEND, ImageBackendConfig
+from models.config import SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND, SHARED_FLUX2_QWEN_IMAGE_BACKEND, ImageBackendConfig
 from pipeline.image_backend import ImageRequest
 from pipeline.backends.flux_local import FluxLocalBackend, qwen_flux_prompt_token_count
 
@@ -988,6 +988,122 @@ class FluxLocalBackendTests(unittest.TestCase):
             {"path": str(component_path), "subfolder": "scheduler", "local_files_only": True},
             FakeComponent.calls,
         )
+
+    def test_flux2_4b_int8_shared_loader_reuses_resident_qwen(self) -> None:
+        import sys
+        import types
+
+        import torch
+
+        class FakeComponent:
+            @classmethod
+            def from_pretrained(cls, path: str, **kwargs: object) -> "FakeComponent":
+                return cls()
+
+            def to(self, *args: object, **kwargs: object) -> "FakeComponent":
+                return self
+
+        class FakePipeline:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def set_progress_bar_config(self, **kwargs: object) -> None:
+                pass
+
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLFlux2 = FakeComponent
+        fake_diffusers.FlowMatchEulerDiscreteScheduler = FakeComponent
+        fake_diffusers.Flux2KleinPipeline = FakePipeline
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoConfig = object
+        fake_transformers.AutoTokenizer = object
+        fake_transformers.Qwen3ForCausalLM = object
+        fake_accelerate = types.ModuleType("accelerate")
+        fake_accelerate.init_empty_weights = object
+        fake_optimum = types.ModuleType("optimum")
+        fake_quanto = types.ModuleType("optimum.quanto")
+        fake_quanto.requantize = object
+        fake_safetensors = types.ModuleType("safetensors")
+        fake_safetensors_torch = types.ModuleType("safetensors.torch")
+        fake_safetensors_torch.load_file = object
+        shared_model = object()
+        shared_tokenizer = object()
+        runtime = types.SimpleNamespace(
+            model=shared_model,
+            tokenizer=shared_tokenizer,
+            quantization="int8",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "flux2-klein-4b-int8"
+            component_path = root / "flux2-klein-4b-components"
+            (model_path / "text_encoder").mkdir(parents=True)
+            (model_path / "tokenizer").mkdir()
+            (model_path / "vae").mkdir()
+            (component_path / "scheduler").mkdir(parents=True)
+            (model_path / "quantized_flux2.py").write_text(
+                "\n".join(
+                    [
+                        "class QuantizedFlux2Transformer2DModel:",
+                        "    def __init__(self): self._wrapped = 'wrapped-transformer'",
+                        "    @classmethod",
+                        "    def from_pretrained(cls, path): return cls()",
+                        "    def to(self, **kwargs): return self",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            for path in [
+                model_path / "config.json",
+                model_path / "quanto_qmap.json",
+                model_path / "text_encoder" / "config.json",
+                model_path / "text_encoder" / "quanto_qmap.json",
+                model_path / "tokenizer" / "tokenizer.json",
+                model_path / "vae" / "config.json",
+                component_path / "model_index.json",
+                component_path / "scheduler" / "scheduler_config.json",
+            ]:
+                path.write_text("{}", encoding="utf-8")
+            (model_path / "diffusion_pytorch_model.safetensors").write_bytes(b"placeholder")
+            (model_path / "text_encoder" / "model.safetensors").write_bytes(b"placeholder")
+            (model_path / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"placeholder")
+            backend = FluxLocalBackend(
+                ImageBackendConfig(
+                    type=SHARED_FLUX2_QWEN_4B_IMAGE_BACKEND,
+                    model_path=str(model_path),
+                    transformer_path=str(component_path),
+                )
+            )
+            backend.device = "cuda"
+
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "diffusers": fake_diffusers,
+                        "transformers": fake_transformers,
+                        "accelerate": fake_accelerate,
+                        "optimum": fake_optimum,
+                        "optimum.quanto": fake_quanto,
+                        "safetensors": fake_safetensors,
+                        "safetensors.torch": fake_safetensors_torch,
+                    },
+                ),
+                patch(
+                    "pipeline.flux2_qwen_runtime.shared_flux2_qwen_runtime",
+                    return_value=runtime,
+                ) as shared_runtime,
+            ):
+                backend._load_flux2_klein_4b_int8(model_path, torch.bfloat16, torch)
+
+        shared_runtime.assert_called_once_with(model_path)
+        self.assertEqual(backend.model_family, "flux2_klein_4b_int8_shared_qwen")
+        self.assertIs(backend.pipe.kwargs["text_encoder"], shared_model)
+        self.assertIs(backend.pipe.kwargs["tokenizer"], shared_tokenizer)
+        self.assertTrue(backend.pipe.kwargs["is_distilled"])
+        self.assertTrue(backend.last_load_metadata["shared_qwen_resident"])
+        self.assertEqual(backend.last_load_metadata["text_encoder_quantization"], "int8")
 
     def test_flux2_base_loader_assembles_undistilled_pipeline_without_resident_qwen(self) -> None:
         import sys

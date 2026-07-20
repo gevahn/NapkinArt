@@ -25,6 +25,7 @@ FLUX2_BACKENDS = frozenset(
         "flux2_klein_kv_fp8_local",
         "flux2_klein_qint8_local",
         "flux2_klein_4b_int8_local",
+        "flux2_klein_4b_int8_shared_qwen_local",
     }
 )
 FLUX_BACKENDS = frozenset({"flux_local"})

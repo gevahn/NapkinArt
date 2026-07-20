@@ -46,11 +46,14 @@ these process-owned caches. Application shutdown releases the shared model
 objects. Changes made in **Settings > Models** are saved for the next launch so
 buttons and project switches cannot mutate model residency.
 
-The text context is capped at 8192 tokens to bound Qwen's KV-cache growth. This
-runtime captures the repeated single-token Qwen forward in a HIP/CUDA graph and
-uses a power-of-two static KV-cache bucket. Parsed scene-text requests run in
-parallel batches of up to eight, after which their transient graph cache is
-released before FLUX inference without unloading either model. Set
+High's text context is capped at 16384 tokens so typical chapters can use a
+single chapter-wide segmentation pass; Low remains capped at 4096 tokens. The
+runtime still bounds Qwen's KV-cache growth by allocating power-of-two buckets
+from each request's actual token count rather than reserving the full ceiling.
+It captures the repeated single-token Qwen forward in a HIP/CUDA graph. Parsed
+scene-text requests run in parallel batches of up to eight for High and four for
+Low, after which their transient graph cache is released before FLUX inference
+without unloading either model. Set
 `NAPKIN_ART_QWEN_CUDAGRAPH=0`
 before launch only when diagnosing the eager Transformers decode path.
 
@@ -65,13 +68,17 @@ For a lower-memory starting point:
 
 ```powershell
 & "$HOME\.napkin-art\env\Scripts\python.exe" .\scripts\download_models.py `
-  --llm qwen2.5-3b-q4_k_m-gpu `
+  --skip-llm `
   --image-backend flux2-klein-4b-int8
 ```
 
-This uses [Qwen2.5 3B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF)
-and [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B),
-with [int8 transformer weights](https://huggingface.co/aydin99/FLUX.2-klein-4B-int8).
+This uses distilled
+[FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) with
+[INT8 transformer and matching Qwen3 weights](https://huggingface.co/aydin99/FLUX.2-klein-4B-int8).
+The published quantized weights total about 8.3 GB. Napkin Art loads both once,
+shares the 4B Qwen between text generation and image conditioning, caps its text
+context at 4096 tokens, and keeps scene batches to four. A 16 GB GPU provides
+useful activation headroom; 12 GB should use conservative 512-768 px outputs.
 Run the following to see all built-in choices or download only one side of the
 pipeline:
 
