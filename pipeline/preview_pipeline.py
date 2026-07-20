@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from bible.bible import Bible, Character, Location
+from bible.bible import Bible, Character, Location, normalize_visual_text
 from models.config import ImageBackendConfig, LlmConfig, uses_shared_flux2_qwen
 from pipeline.generation import (
     FLUX_BACKEND_TYPES,
@@ -287,8 +287,8 @@ def image_generation_requires_text_llm_release(
     return image_config.type in LOCAL_IMAGE_BACKEND_TYPES and not uses_shared_flux2_qwen(llm_config, image_config)
 
 
-def _clean_context_text(value: str, max_words: int = 40) -> str:
-    value = " ".join(str(value or "").strip().split())
+def _clean_context_text(value: object, max_words: int = 40) -> str:
+    value = normalize_visual_text(value)
     if not value:
         return ""
     words = value.split()
@@ -297,9 +297,9 @@ def _clean_context_text(value: str, max_words: int = 40) -> str:
     return value
 
 
-def _clean_context_sentence(value: str, max_words: int = 40) -> str:
+def _clean_context_sentence(value: object, max_words: int = 40) -> str:
     """Keep one complete prose thought instead of cutting context in mid-sentence."""
-    cleaned = " ".join(str(value or "").strip().split())
+    cleaned = normalize_visual_text(value)
     if not cleaned:
         return ""
     sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip().rstrip(".!?")
@@ -470,9 +470,9 @@ def style_anchor_terms(bible: Bible | None) -> str:
     return style_contract_prose(bible)
 
 
-def normalize_flux_prompt_prose(prompt: str, max_words: int = FINAL_PROMPT_MAX_WORDS) -> str:
+def normalize_flux_prompt_prose(prompt: object, max_words: int = FINAL_PROMPT_MAX_WORDS) -> str:
     """Clean and bound a FLUX prompt without inventing relationships between comma clauses."""
-    cleaned = " ".join(str(prompt or "").strip().strip("\"'`").split())
+    cleaned = normalize_visual_text(prompt)
     if not cleaned:
         return ""
 
@@ -553,7 +553,7 @@ def scene_continuity_prose(
         characters = _matching_characters(bible, passage, entity_ids)
         normalized_scene = f" {_matchable_text(scene_prompt)} "
         for character in characters:
-            appearance = _clean_context_text(character.appearance_prompt(), 22)
+            appearance = _clean_context_text(character.appearance_prompt(include_body=False), 22)
             if appearance:
                 normalized_name = _matchable_text(character.display_name)
                 if normalized_name and f" {normalized_name} " in normalized_scene:
@@ -562,6 +562,9 @@ def scene_continuity_prose(
                     sentences.append(f"The described person is {character.display_name}, with {appearance}.")
                 else:
                     sentences.append(f"{character.display_name} has {appearance}.")
+            body = _clean_context_text(character.body_prompt(), 18)
+            if body:
+                sentences.append(f"{character.display_name} has {body}.")
     for trigger in lora_trigger_terms or []:
         cleaned = _clean_context_text(trigger, 12)
         if cleaned:
@@ -736,7 +739,7 @@ def synthesize_blurb_with_llm(
 
 
 def normalize_animation_prompt(value: object, max_words: int = 100) -> str:
-    cleaned = " ".join(str(value or "").strip().strip("\"'`").split())
+    cleaned = normalize_visual_text(value)
     words = cleaned.split()
     if len(words) > max_words:
         cleaned = " ".join(words[:max_words]).rstrip(" ,;:")
@@ -1108,7 +1111,7 @@ def _batch_scene_payload(requests: list[PreviewTextBatchRequest], bible: Bible |
 
 
 def _clean_plan_value(value: object, max_words: int = 36) -> str:
-    cleaned = " ".join(str(value or "").strip().strip("\"'`").split())
+    cleaned = normalize_visual_text(value)
     if not cleaned or is_output_template_placeholder(cleaned):
         return ""
     words = cleaned.split()
@@ -1216,9 +1219,13 @@ def _coerce_batch_scene_payloads(payload: dict[str, Any]) -> dict[int, dict[str,
             index = int(raw_index)
         except (TypeError, ValueError):
             continue
-        blurb = str(item.get("blurb") or item.get("scene_blurb") or item.get("description") or "")
-        positive = str(item.get("positive_prompt") or item.get("prompt") or item.get("image_prompt") or "")
-        animation = str(item.get("animation_prompt") or item.get("motion_prompt") or item.get("animation") or "")
+        blurb = normalize_visual_text(item.get("blurb") or item.get("scene_blurb") or item.get("description"))
+        positive = normalize_visual_text(
+            item.get("positive_prompt") or item.get("prompt") or item.get("image_prompt")
+        )
+        animation = normalize_visual_text(
+            item.get("animation_prompt") or item.get("motion_prompt") or item.get("animation")
+        )
         if not (blurb or positive or animation):
             continue
         clean_blurb = "" if is_output_template_placeholder(blurb) else normalize_scene_blurb(blurb)
@@ -1438,6 +1445,31 @@ def _emit_batch_progress(
         pass
 
 
+def _format_text_eta(seconds: float) -> str:
+    total_seconds = max(1, int(math.ceil(seconds)))
+    if total_seconds < 60:
+        return f"{total_seconds}s"
+    minutes, remaining_seconds = divmod(total_seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {remaining_seconds:02d}s"
+    hours, remaining_minutes = divmod(minutes, 60)
+    return f"{hours}h {remaining_minutes:02d}m"
+
+
+def _text_progress_metrics_suffix(
+    generated_tokens: int,
+    elapsed_seconds: float,
+    remaining_token_budget: int,
+) -> str:
+    if generated_tokens <= 0 or elapsed_seconds < 0.25:
+        return ""
+    tokens_per_second = float(generated_tokens) / elapsed_seconds
+    suffix = f" - {tokens_per_second:.1f} tok/s"
+    if remaining_token_budget > 0 and tokens_per_second > 0:
+        suffix += f" - ETA up to {_format_text_eta(remaining_token_budget / tokens_per_second)}"
+    return suffix
+
+
 def prepare_preview_text_batch(
     requests: list[PreviewTextBatchRequest],
     use_llm: bool = True,
@@ -1513,37 +1545,55 @@ def prepare_preview_text_batch(
 
     synthesized: dict[int, dict[str, str]] = {}
     completed = 0
-    for chunk in _chunks(llm_requests, batch_size):
+    text_chunks = _chunks(llm_requests, batch_size)
+    chunk_max_tokens = [
+        (
+            _preview_text_scene_max_tokens(config.llm)
+            if _supports_parallel_scene_text(llm_instance, len(chunk))
+            else _preview_text_batch_max_tokens(config.llm, len(chunk))
+        )
+        for chunk in text_chunks
+    ]
+    chunk_token_budgets = [
+        max_tokens * len(chunk)
+        if _supports_parallel_scene_text(llm_instance, len(chunk))
+        else max_tokens
+        for chunk, max_tokens in zip(text_chunks, chunk_max_tokens)
+    ]
+    for chunk_index, chunk in enumerate(text_chunks):
         chunk_range = f"scenes {completed + 1}-{completed + len(chunk)} of {len(llm_requests)}"
-        for request in chunk:
+        chunk_start_fraction = float(completed) / float(max(1, len(llm_requests)))
+        chunk_start_progress = 10 + round(83 * chunk_start_fraction)
+        for request in llm_requests:
             _emit_batch_progress(
                 progress_callback,
                 request,
                 "llm_render",
                 f"Writing {chunk_range}",
-                current=10,
+                current=chunk_start_progress,
                 total=100,
             )
 
         synthesis_started_at = time.monotonic()
+        future_token_budget = sum(chunk_token_budgets[chunk_index + 1 :])
 
         def synthesis_progress(phase: str, generated_tokens: int, token_budget: int) -> None:
             ratio = min(max(float(generated_tokens) / float(max(1, token_budget)), 0.0), 1.0)
             elapsed = max(0.0, time.monotonic() - synthesis_started_at)
-            rate_suffix = (
-                f" - {generated_tokens / elapsed:.1f} tok/s"
-                if generated_tokens > 0 and elapsed >= 0.25
-                else ""
-            )
             if phase == "render":
-                current = 10 + round(83 * ratio)
+                overall_ratio = (completed + len(chunk) * ratio) / float(max(1, len(llm_requests)))
+                current = 10 + round(83 * overall_ratio)
                 progress_phase = "llm_render"
-                label = f"Writing {chunk_range} - {generated_tokens}/{token_budget} tokens{rate_suffix}"
+                remaining_budget = max(0, token_budget - generated_tokens) + future_token_budget
+                metrics = _text_progress_metrics_suffix(generated_tokens, elapsed, remaining_budget)
+                label = f"Writing {chunk_range} - {generated_tokens}/{token_budget} tokens{metrics}"
             else:
-                current = 93
+                overall_ratio = (completed + len(chunk)) / float(max(1, len(llm_requests)))
+                current = 10 + round(83 * overall_ratio)
                 progress_phase = "llm_render_done"
-                label = f"Scene text written - {generated_tokens} tokens{rate_suffix}"
-            for progress_request in chunk:
+                metrics = _text_progress_metrics_suffix(generated_tokens, elapsed, future_token_budget)
+                label = f"Finished {chunk_range} - {generated_tokens} tokens{metrics}"
+            for progress_request in llm_requests:
                 _emit_batch_progress(
                     progress_callback,
                     progress_request,
@@ -1561,51 +1611,63 @@ def prepare_preview_text_batch(
                 chunk,
                 bible=bible,
                 llm=llm_instance,
-                max_tokens=(
-                    _preview_text_scene_max_tokens(config.llm)
-                    if _supports_parallel_scene_text(llm_instance, len(chunk))
-                    else _preview_text_batch_max_tokens(config.llm, len(chunk))
-                ),
+                max_tokens=chunk_max_tokens[chunk_index],
                 progress_callback=synthesis_progress,
             )
         except Exception as exc:
             print(f"LLM batch scene text synthesis failed, falling back to per-scene prompt pass: {exc}")
         missing_requests = [request for request in chunk if request.index not in chunk_results]
         for request in missing_requests:
+            retry_progress_value = 10 + round(
+                83 * (completed + len(chunk)) / float(max(1, len(llm_requests)))
+            )
             _emit_batch_progress(
                 progress_callback,
                 request,
                 "llm_retry",
                 f"Retrying scene {request.index + 1} text",
-                current=93,
+                current=retry_progress_value,
                 total=100,
             )
             try:
+                retry_started_at = time.monotonic()
+
+                def retry_progress(phase: str, generated_tokens: int, token_budget: int) -> None:
+                    elapsed = max(0.0, time.monotonic() - retry_started_at)
+                    remaining_budget = future_token_budget
+                    if phase == "render":
+                        remaining_budget += max(0, token_budget - generated_tokens)
+                    metrics = _text_progress_metrics_suffix(generated_tokens, elapsed, remaining_budget)
+                    label = (
+                        f"Retrying scene {request.index + 1} - "
+                        f"{generated_tokens}/{token_budget} tokens{metrics}"
+                    )
+                    for progress_request in llm_requests:
+                        _emit_batch_progress(
+                            progress_callback,
+                            progress_request,
+                            "llm_retry",
+                            label,
+                            current=retry_progress_value,
+                            total=100,
+                        )
+
                 chunk_results.update(
                     synthesize_preview_text_batch_with_llm(
                         [request],
                         bible=bible,
                         llm=llm_instance,
                         max_tokens=_preview_text_scene_max_tokens(config.llm),
+                        progress_callback=retry_progress,
                     )
                 )
             except Exception as exc:
                 print(f"LLM scene text retry failed for scene {request.index + 1}: {exc}")
         synthesized.update(chunk_results)
-        for request in chunk:
-            if request.index not in chunk_results:
-                continue
-            _emit_batch_progress(
-                progress_callback,
-                request,
-                "llm_finalize",
-                "Finalizing scene text",
-                current=95,
-                total=100,
-            )
         completed += len(chunk)
 
-    for request in requests:
+    finalization_total = max(1, len(requests))
+    for finalization_index, request in enumerate(requests, start=1):
         raw = synthesized.get(request.index, {})
         if not raw and not request.preserve_prompt:
             continue
@@ -1630,6 +1692,14 @@ def prepare_preview_text_batch(
             )
         )
         try:
+            _emit_batch_progress(
+                progress_callback,
+                request,
+                "llm_finalize",
+                f"Finalizing scene text {finalization_index}/{finalization_total}",
+                current=93 + round(5 * finalization_index / finalization_total),
+                total=100,
+            )
             text = prepare_preview_text(
                 passage=request.passage,
                 fallback_prompt=fallback_prompt,
@@ -1721,8 +1791,8 @@ GENERIC_FALLBACK_PROMPT_MARKERS = (
 )
 
 
-def normalize_scene_blurb(blurb: str, max_words: int = 70) -> str:
-    blurb = " ".join(blurb.strip().strip("\"'`").split())
+def normalize_scene_blurb(blurb: object, max_words: int = 70) -> str:
+    blurb = normalize_visual_text(blurb)
     blurb = re.sub(r"^(scene\s+blurb|blurb|summary)\s*:\s*", "", blurb, flags=re.IGNORECASE).strip()
     words = blurb.split()
     if len(words) > max_words:
@@ -1786,8 +1856,8 @@ def is_usable_scene_blurb(blurb: str, source_passage: str) -> bool:
     return True
 
 
-def normalize_image_prompt(prompt: str, max_phrases: int = 18, max_words: int = 84) -> str:
-    prompt = " ".join(prompt.strip().strip("\"'`").split())
+def normalize_image_prompt(prompt: object, max_phrases: int = 18, max_words: int = 84) -> str:
+    prompt = normalize_visual_text(prompt)
     raw_phrases = [part.strip(" .;:") for part in prompt.split(",")]
     phrases: list[str] = []
     seen: set[str] = set()

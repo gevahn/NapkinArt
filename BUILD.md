@@ -43,8 +43,11 @@ activity spinner and stage-weighted approximate percentage, then keeps them
 resident across project switches. One native FP8 Qwen instance is shared by text
 generation and `Flux2KleinPipeline`; text and image tasks never evict or replace
 these process-owned caches. Application shutdown releases the shared model
-objects. Changes made in **Settings > Models** are saved for the next launch so
-buttons and project switches cannot mutate model residency.
+objects. Changes made in **Settings > Generation pipeline** select a complete
+registered text-and-image pair and are saved for the next launch, so buttons and
+project switches cannot mutate model residency. The settings panel can health-test
+the active resident pair with a structured text task and a real 512 x 512 image;
+the test uses the normal serial inference worker and performs no model swap.
 
 High's text context is capped at 16384 tokens so typical chapters can use a
 single chapter-wide segmentation pass; Low remains capped at 4096 tokens. The
@@ -98,12 +101,14 @@ accept its terms, and authenticate in the same environment before downloading:
 & "$HOME\.napkin-art\env\Scripts\hf.exe" auth login
 ```
 
-The recommendations are defaults, not a closed model list. Most compatible
-GGUF chat models, Transformers causal-language-model folders, Diffusers-style
-FLUX or Stable Diffusion folders, and supported SDXL `.safetensors` checkpoints
-can be selected by path in **Settings > Models**. The architecture, tokenizer,
-quantization, and folder layout still need to match an implemented Napkin Art
-backend, so an arbitrary checkpoint is not guaranteed to load.
+The settings UI exposes complete, registered generation pipelines rather than
+independent component paths. A supported pipeline pairs a sufficiently capable
+generative LLM with an image generator and defines their shared residency,
+conditioning, quantization, capabilities, and health-test profile. Additional
+families can be added behind pipeline adapters, but arbitrary checkpoints are not
+assumed to be safe or behaviorally interchangeable with one member of a tested
+pair. The component-oriented downloader switches remain available for backend
+development and migration of older configurations.
 
 ## Windows Launch
 

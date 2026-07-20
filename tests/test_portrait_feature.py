@@ -239,6 +239,36 @@ class PortraitFeatureTests(unittest.TestCase):
         self.assertEqual(portrait_job.steps, 18)
         self.assertEqual(portrait_job.sampler, "flow_match_euler")
 
+    def test_each_portrait_button_click_uses_a_fresh_random_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project = NapkinArtProjectView(
+                folder=Path(temp_dir),
+                name="Portrait Seed Project",
+                mode="illustrate",
+                chapter_title="Chapter 1",
+                input_text="Elena waits.",
+                passages=["Elena waits."],
+                vignettes=[VignetteView(1, "Elena waits.", "Elena waits.", "prompt", "pending", False, False)],
+                vignette_count=1,
+                bible=Bible(characters={"elena": Character(id="elena", display_name="Elena")}),
+            )
+            state = AppState(project=project, auto_queue_missing=False)
+            state.selected_character_id = "elena"
+
+            with patch("pipeline.portrait.random_portrait_seed", side_effect=[101, 202]):
+                self.assertTrue(state.generate_character_portraits(start_worker=False))
+                first_task = state.generation_worker._tasks.get_nowait()
+                state.generation_worker._tasks.task_done()
+                state.portrait_task_id = None
+                self.assertTrue(state.generate_character_portraits(start_worker=False))
+                second_task = state.generation_worker._tasks.get_nowait()
+                state.generation_worker._tasks.task_done()
+
+        first_job = first_task.task.payload["job"]
+        second_job = second_task.task.payload["job"]
+        self.assertEqual(first_job.seed, 101)
+        self.assertEqual(second_job.seed, 202)
+
     def test_approved_portrait_persists_and_resolves_only_when_character_appears(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             project = Path(temp_dir)

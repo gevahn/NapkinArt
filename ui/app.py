@@ -13,8 +13,9 @@ from pathlib import Path
 from queue import Empty, Queue
 
 from imgui_bundle import ImVec2, ImVec4, hello_imgui, imgui
+from PIL import Image
 
-from bible.bible import Bible, Character, Location, save_bible
+from bible.bible import CHARACTER_BODY_BUILD_OPTIONS, Bible, Character, Location, save_bible
 from bible.project import (
     DEFAULT_IMAGE_SAMPLER,
     IMAGE_SAMPLERS,
@@ -246,6 +247,17 @@ class PreviewGenerationResult:
 
 
 @dataclass
+class PipelineHealthTestResult:
+    pipeline_key: str
+    text_output: str
+    text_seconds: float
+    text_tokens_per_second: float
+    image_path: Path
+    image_seconds: float
+    image_stats: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass
 class AppState:
     project: NapkinArtProjectView
     selected_passage: int = 0
@@ -301,6 +313,8 @@ class AppState:
     selected_location_id: str = ""
     bible_status: str = ""
     bible_analysis_task_id: str | None = None
+    bible_analysis_progress_updates: Queue[tuple[str, ImageProgress]] = field(default_factory=Queue)
+    bible_analysis_progress: ImageProgress | None = None
     segment_task_id: str | None = None
     segment_task_chapter_num: int | None = None
     segment_task_chapters: dict[str, int] = field(default_factory=dict)
@@ -314,6 +328,7 @@ class AppState:
     show_resegment_confirmation: bool = False
     resegment_confirmation_reasons: list[str] = field(default_factory=list)
     show_reparse_confirmation: bool = False
+    reparse_clear_protected_prompts: bool = False
     manuscript_draft: str = ""
     manuscript_status: str = ""
     show_cover_page: bool = False
@@ -328,6 +343,7 @@ class AppState:
     lora_error: str = ""
     lora_test_results: dict[str, str] = field(default_factory=dict)
     model_settings_loaded: bool = False
+    model_pipeline_key: str = ""
     model_llm_key: str = ""
     model_llm_backend: str = ""
     model_llm_path: str = ""
@@ -340,6 +356,12 @@ class AppState:
     model_transformer_path: str = ""
     model_status: str = ""
     model_error: str = ""
+    pipeline_test_task_id: str | None = None
+    pipeline_test_progress_updates: Queue[tuple[str, str, float | None]] = field(default_factory=Queue)
+    pipeline_test_progress: float | None = None
+    pipeline_test_status: str = ""
+    pipeline_test_error: str = ""
+    pipeline_test_result: PipelineHealthTestResult | None = None
     ui_text_scale: float = 1.0
     ui_settings_error: str = ""
     toolbar_icons: dict[str, Texture] = field(default_factory=dict)
@@ -420,10 +442,13 @@ class AppState:
 
     def _load_backend_label(self) -> str:
         try:
-            from models.config import find_image_quality_preset
+            from models.config import find_generation_pipeline_preset, find_image_quality_preset
             from pipeline.model_lifecycle import runtime_config
 
             config = runtime_config()
+            pipeline = find_generation_pipeline_preset(config.llm, config.image_backend)
+            if pipeline is not None:
+                return pipeline.label
             quality = find_image_quality_preset(config.image_backend)
             if quality is not None:
                 return f"{quality.label} quality"
@@ -464,6 +489,32 @@ class AppState:
             return text_llm_cache_is_loaded(), backend_cache_is_loaded()
         except Exception:
             return False, False
+
+    def recommended_workflow_step(self) -> str | None:
+        """Return the next top-bar action that advances the active chapter."""
+        if not self.project.input_text.strip():
+            return "load_text"
+        if self.bible_analysis_task_id is not None or self.bible_is_empty():
+            return "analyze"
+        if self._chapter_segmentation_is_running() or self._chapter_needs_segmentation():
+            return "segment"
+        chapter = self._active_chapter()
+        if chapter is None or not chapter.vignettes:
+            return "segment"
+        current_chapter_key = self.project.chapter_num
+        if any(chapter_num == current_chapter_key for chapter_num, _index in self.text_prep_queued):
+            return "parse"
+        if not self.current_chapter_is_fully_parsed():
+            return "parse"
+        if any(chapter_num == current_chapter_key for chapter_num, _index in self.generation_queued):
+            return "image_gen"
+        if any(
+            not vignette.locked
+            and (vignette.dirty or self._best_image_path(vignette) is None)
+            for vignette in chapter.vignettes
+        ):
+            return "image_gen"
+        return None
 
     def _chapter_by_num(self, chapter_num: int) -> ChapterView | None:
         for chapter in self.project.chapters:
@@ -908,6 +959,7 @@ class AppState:
         self.active_generation_index = None
         self.active_generation_key = None
         self.bible_analysis_task_id = None
+        self.bible_analysis_progress = None
         self.segment_task_id = None
         self.segment_task_chapter_num = None
         self.segment_task_chapters.clear()
@@ -917,9 +969,16 @@ class AppState:
         self.animation_progress = None
         self.animation_status = ""
         self.animation_error = ""
+        self.pipeline_test_task_id = None
+        self.pipeline_test_progress = None
+        self.pipeline_test_status = ""
+        self.pipeline_test_error = ""
+        self.pipeline_test_result = None
         self._drain_queue(self.generation_results)
         self._drain_queue(self.generation_progress_updates)
+        self._drain_queue(self.bible_analysis_progress_updates)
         self._drain_queue(self.animation_progress_updates)
+        self._drain_queue(self.pipeline_test_progress_updates)
 
     def _cancel_generation_for_index(self, index: int, chapter_num: int | None = None) -> None:
         key = self._generation_key(index, chapter_num)
@@ -1243,6 +1302,7 @@ class AppState:
         start_worker: bool = True,
         followup: TextPrepFollowup = TextPrepFollowup.NONE,
         reparse_all: bool = False,
+        clear_protected_prompts: bool = False,
     ) -> int:
         if not self._ensure_bible_before_text_prep(start_worker=start_worker):
             return 0
@@ -1258,7 +1318,7 @@ class AppState:
                     continue
                 vignette = chapter.vignettes[index]
                 key = self._generation_key(index, target_chapter_num)
-                if vignette.locked or not vignette.source_text.strip():
+                if (vignette.locked and not clear_protected_prompts) or not vignette.source_text.strip():
                     continue
                 if key in self.generation_queued or key in self.text_prep_queued:
                     continue
@@ -1306,11 +1366,12 @@ class AppState:
                 allow_locked=is_selected_scene,
                 illustration_directions=self.project.illustration_directions,
             )
-            preserve_existing_prompt = vignette.prompt_manual or not needs_text_prep
+            prompt_is_manual = vignette.prompt_manual and not (reparse_all and clear_protected_prompts)
+            preserve_existing_prompt = prompt_is_manual or not needs_text_prep
             if reparse_all:
                 scene_blurb = ""
                 animation_prompt = ""
-                if not vignette.prompt_manual:
+                if not prompt_is_manual:
                     prompt = passage_prompt(vignette.source_text)
             jobs.append(
                 PreviewGenerationJob(
@@ -1337,7 +1398,7 @@ class AppState:
                     loras_enabled=list(self.project.loras_enabled),
                     preserve_prompt=preserve_existing_prompt,
                     refresh_text=reparse_all,
-                    prompt_manual=vignette.prompt_manual,
+                    prompt_manual=prompt_is_manual,
                     aspect_ratio=vignette.aspect_ratio,
                     animation_prompt=animation_prompt,
                 )
@@ -1514,36 +1575,67 @@ class AppState:
 
     def request_parse_current_chapter(self, start_worker: bool = True) -> bool:
         if self.current_chapter_is_fully_parsed():
+            self.reparse_clear_protected_prompts = False
             self.show_reparse_confirmation = True
             self.status = "confirm reparse"
             return False
         return self.parse_current_chapter(start_worker=start_worker)
 
-    def confirm_reparse_current_chapter(self, start_worker: bool = True) -> bool:
+    def confirm_reparse_current_chapter(
+        self,
+        start_worker: bool = True,
+        clear_protected_prompts: bool | None = None,
+    ) -> bool:
+        clear_protected = (
+            self.reparse_clear_protected_prompts
+            if clear_protected_prompts is None
+            else clear_protected_prompts
+        )
         self.show_reparse_confirmation = False
-        return self.parse_current_chapter(start_worker=start_worker, reparse_all=True)
+        self.reparse_clear_protected_prompts = False
+        return self.parse_current_chapter(
+            start_worker=start_worker,
+            reparse_all=True,
+            clear_protected_prompts=clear_protected,
+        )
 
     def cancel_reparse_confirmation(self) -> None:
         self.show_reparse_confirmation = False
+        self.reparse_clear_protected_prompts = False
         self.status = "ready"
 
-    def _mark_reparse_blurbs_pending(self, chapter_num: int) -> int:
+    def _mark_reparse_blurbs_pending(
+        self,
+        chapter_num: int,
+        clear_protected_prompts: bool = False,
+    ) -> int:
         chapter = self._chapter_by_num(chapter_num)
         if chapter is None:
             return 0
         changed = 0
         selected_changed = False
         for index, vignette in enumerate(chapter.vignettes):
-            if vignette.locked or not vignette.source_text.strip():
+            if (vignette.locked and not clear_protected_prompts) or not vignette.source_text.strip():
                 continue
             vignette.blurb = PENDING_SCENE_BLURB
-            vignette.dirty = True
+            if not vignette.locked:
+                vignette.dirty = True
             save_vignette_blurb(
                 self.project.folder,
                 vignette.index,
                 PENDING_SCENE_BLURB,
                 chapter_num,
             )
+            if clear_protected_prompts:
+                vignette.image_prompt = passage_prompt(vignette.source_text)
+                vignette.prompt_manual = False
+                save_vignette_prompt(
+                    self.project.folder,
+                    vignette.index,
+                    vignette.image_prompt,
+                    chapter_num,
+                    prompt_manual=False,
+                )
             changed += 1
             if chapter_num == self.project.chapter_num and index == self.selected_passage:
                 selected_changed = True
@@ -1552,9 +1644,20 @@ class AppState:
             self.blurb_draft = PENDING_SCENE_BLURB
             self.blurb_editing = False
             self.blurb_pending = False
+            if clear_protected_prompts:
+                selected = chapter.vignettes[self.selected_passage]
+                self.prompt = selected.image_prompt
+                self.prompt_draft = self.prompt
+                self.prompt_editing = False
+                self.prompt_pending = False
         return changed
 
-    def parse_current_chapter(self, start_worker: bool = True, reparse_all: bool = False) -> bool:
+    def parse_current_chapter(
+        self,
+        start_worker: bool = True,
+        reparse_all: bool = False,
+        clear_protected_prompts: bool = False,
+    ) -> bool:
         if self.segment_task_chapters:
             self.status = "wait for segmentation"
             return False
@@ -1573,13 +1676,17 @@ class AppState:
             start_worker=start_worker,
             followup=TextPrepFollowup.NONE,
             reparse_all=reparse_all,
+            clear_protected_prompts=clear_protected_prompts,
         )
         if not queued_count:
             if self.status != "LLM disabled; no scene text parsed":
                 self.status = "no scenes need parsing"
             return False
         if reparse_all:
-            self._mark_reparse_blurbs_pending(self.project.chapter_num)
+            self._mark_reparse_blurbs_pending(
+                self.project.chapter_num,
+                clear_protected_prompts=clear_protected_prompts,
+            )
         return True
 
     def generate_current_chapter_images(self, start_worker: bool = True) -> bool:
@@ -1614,7 +1721,9 @@ class AppState:
 
     def refresh_generation_progress(self) -> None:
         self._drain_generation_progress_updates()
+        self._drain_bible_analysis_progress_updates()
         self._drain_animation_progress_updates()
+        self._drain_pipeline_test_progress_updates()
         worker = self.generation_worker
         if worker is None:
             self.active_generation_index = None
@@ -1624,6 +1733,17 @@ class AppState:
         if active_task is None:
             self.active_generation_index = None
             self.active_generation_key = None
+            return
+        if active_task.kind == "pipeline_health_test":
+            self.active_generation_index = None
+            self.active_generation_key = None
+            self.status = self.pipeline_test_status or "Testing active pipeline"
+            return
+        if active_task.kind == "bible_analysis":
+            self.active_generation_index = None
+            self.active_generation_key = None
+            progress = self.bible_analysis_progress
+            self.status = progress.label if progress is not None else "Preparing manuscript analysis"
             return
         if active_task.kind == "chapter_segmentation":
             self.active_generation_index = None
@@ -1681,6 +1801,26 @@ class AppState:
             self.animation_progress = progress
             self.animation_status = progress.label
 
+    def _drain_bible_analysis_progress_updates(self) -> None:
+        while True:
+            try:
+                task_id, progress = self.bible_analysis_progress_updates.get_nowait()
+            except Empty:
+                break
+            if task_id != self.bible_analysis_task_id:
+                continue
+            previous_fraction = self.bible_analysis_progress.fraction if self.bible_analysis_progress else None
+            if previous_fraction is not None and progress.fraction is not None and progress.fraction < previous_fraction:
+                progress = ImageProgress(
+                    phase=progress.phase,
+                    label=progress.label,
+                    current=self.bible_analysis_progress.current,
+                    total=self.bible_analysis_progress.total,
+                    detail=progress.detail,
+                )
+            self.bible_analysis_progress = progress
+            self.bible_status = progress.label
+
     @staticmethod
     def _release_image_model_for_text_task() -> None:
         """Release an incompatible image model before a text task."""
@@ -1730,6 +1870,8 @@ class AppState:
 
         if task.kind == "bible_analysis":
             return self._run_bible_analysis_task(task)
+        if task.kind == "pipeline_health_test":
+            return self._run_pipeline_health_test_task(task)
         if task.kind == "chapter_segmentation":
             return self._run_chapter_segmentation_task(task)
         if task.kind == "chapter_text_prep":
@@ -1774,7 +1916,14 @@ class AppState:
             self._release_image_model_for_text_task()
         from pipeline.bible_synthesis import analyze_bible
 
-        return analyze_bible(text, use_llm=use_llm)
+        def progress_callback(progress: ImageProgress) -> None:
+            self.bible_analysis_progress_updates.put((task.task_id, progress))
+
+        return analyze_bible(
+            text,
+            use_llm=use_llm,
+            progress_callback=progress_callback,
+        )
 
     def _run_chapter_segmentation_task(self, task: WorkerTask) -> ChapterSegmentationResult:
         job = task.payload.get("job") if isinstance(task.payload, dict) else None
@@ -2338,7 +2487,9 @@ class AppState:
     def _handle_bible_analysis_worker_result(self, task_id: str, payload: object, error: str | None) -> None:
         if self.bible_analysis_task_id != task_id:
             return
+        self._drain_bible_analysis_progress_updates()
         self.bible_analysis_task_id = None
+        self.bible_analysis_progress = None
         if error:
             self.bible_status = f"analysis failed: {error[:80]}"
             return
@@ -2588,6 +2739,13 @@ class AppState:
                 saw_result = True
                 if worker_result.kind == "bible_analysis":
                     self._handle_bible_analysis_worker_result(
+                        worker_result.task_id,
+                        worker_result.payload,
+                        worker_result.error,
+                    )
+                    continue
+                if worker_result.kind == "pipeline_health_test":
+                    self._handle_pipeline_health_test_result(
                         worker_result.task_id,
                         worker_result.payload,
                         worker_result.error,
@@ -3224,7 +3382,7 @@ class AppState:
             return False
         if backend_type not in FLUX_REFERENCE_BACKEND_TYPES:
             self.animation_error = (
-                "Animate requires a FLUX.2 Klein backend. Select Low or High image quality in Models, then try again."
+                "Animate requires a FLUX.2 Klein pipeline. Select Low or High in Settings, then try again."
             )
             self.animation_status = "FLUX.2 Klein required"
             return False
@@ -3460,6 +3618,7 @@ class AppState:
             PortraitBatchGenerationJob,
             PortraitGenerationJob,
             character_portrait_path,
+            random_portrait_seed,
         )
         from pipeline.preview_pipeline import style_contract_prose
 
@@ -3473,15 +3632,16 @@ class AppState:
         if not missing:
             return 0
         style_context = style_contract_prose(self.project.bible)
+        batch_seed = random_portrait_seed()
         jobs = [
             PortraitGenerationJob(
                 project_folder=self.project.folder,
                 character_id=character_id,
                 display_name=character.display_name,
                 blurb=character.blurb,
-                prompt_tokens=character.appearance_prompt(),
+                prompt_tokens=character.appearance_prompt(include_body=False),
                 style_context=style_context,
-                seed=max(1, self.seed + index * 7919),
+                seed=batch_seed + index * 7919,
                 count=1,
                 steps=self.project.image_gen.steps,
                 sampler=self.project.image_gen.sampler,
@@ -3504,7 +3664,7 @@ class AppState:
         return len(jobs)
 
     def generate_character_portraits(self, character_id: str | None = None, start_worker: bool = True) -> bool:
-        from pipeline.portrait import PORTRAIT_COUNT, PortraitGenerationJob
+        from pipeline.portrait import PORTRAIT_COUNT, PortraitGenerationJob, random_portrait_seed
         from pipeline.preview_pipeline import style_contract_prose
 
         character_id = character_id or self.selected_character_id
@@ -3521,9 +3681,9 @@ class AppState:
             character_id=character.id,
             display_name=character.display_name,
             blurb=character.blurb,
-            prompt_tokens=character.appearance_prompt(),
+            prompt_tokens=character.appearance_prompt(include_body=False),
             style_context=style_contract_prose(self.project.bible),
-            seed=max(1, self.seed),
+            seed=random_portrait_seed(),
             count=PORTRAIT_COUNT,
             steps=self.project.image_gen.steps,
             sampler=self.project.image_gen.sampler,
@@ -3829,8 +3989,6 @@ class AppState:
                 "geography",
                 "register",
                 "visual_tone",
-                "art_style",
-                "palette",
                 "notes",
             )
         )
@@ -3847,7 +4005,14 @@ class AppState:
             description="Analyze manuscript Bible",
         )
         self.bible_analysis_task_id = worker.submit(task)
-        self.bible_status = "analyzing"
+        self.bible_analysis_progress = ImageProgress(
+            "bible_queued",
+            "Manuscript analysis queued",
+            current=0,
+            total=100,
+            detail="Waiting for the text model",
+        )
+        self.bible_status = self.bible_analysis_progress.label
         if start_worker:
             worker.start()
         self.status = self._queue_status_text()
@@ -3947,12 +4112,20 @@ class AppState:
         if self.model_settings_loaded and not force:
             return
         try:
-            from models.config import find_image_model_preset, find_image_quality_preset, find_llm_preset, load_global_config
+            from models.config import (
+                find_generation_pipeline_preset,
+                find_image_model_preset,
+                find_image_quality_preset,
+                find_llm_preset,
+                load_global_config,
+            )
 
             config = load_global_config()
+            pipeline_preset = find_generation_pipeline_preset(config.llm, config.image_backend)
             llm_preset = find_llm_preset(config.llm)
             image_preset = find_image_model_preset(config.image_backend)
             image_quality = find_image_quality_preset(config.image_backend)
+            self.model_pipeline_key = pipeline_preset.key if pipeline_preset else "custom"
             self.model_llm_key = llm_preset.key if llm_preset else "custom"
             self.model_llm_backend = config.llm.backend
             self.model_llm_path = config.llm.model_path
@@ -3968,6 +4141,32 @@ class AppState:
         except Exception as exc:
             self.model_error = f"Could not load model settings: {exc}"
             self.model_settings_loaded = True
+
+    def select_generation_pipeline_preset(self, key: str) -> None:
+        from models.config import generation_pipeline_configs, get_generation_pipeline_preset
+
+        preset = get_generation_pipeline_preset(key)
+        if preset is None:
+            self.model_error = f"Unknown generation pipeline: {key}"
+            self.model_status = ""
+            return
+        llm, image = generation_pipeline_configs(preset)
+        self.model_pipeline_key = preset.key
+        self.model_llm_key = preset.llm_preset_key
+        self.model_llm_backend = llm.backend
+        self.model_llm_path = llm.model_path
+        self.model_llm_n_ctx = llm.n_ctx
+        self.model_llm_n_gpu_layers = llm.n_gpu_layers
+        self.model_image_key = preset.image_model_preset_key
+        self.model_image_quality_key = preset.quality_key
+        self.model_image_backend = image.type
+        self.model_image_path = image.model_path or ""
+        self.model_transformer_path = image.transformer_path or ""
+        self.model_status = f"Selected {preset.label}. Apply and restart to use it."
+        self.model_error = ""
+        self.pipeline_test_status = ""
+        self.pipeline_test_error = ""
+        self.pipeline_test_result = None
 
     def _select_shared_qwen_flux_pair(
         self,
@@ -4062,6 +4261,13 @@ class AppState:
             return
 
     def select_image_quality_preset(self, key: str) -> None:
+        from models.config import GENERATION_PIPELINE_PRESETS
+
+        pipeline = next((preset for preset in GENERATION_PIPELINE_PRESETS if preset.quality_key == key), None)
+        if pipeline is not None:
+            self.select_generation_pipeline_preset(pipeline.key)
+            return
+
         from models.config import SHARED_FLUX2_QWEN_IMAGE_BACKENDS, get_image_model_preset, get_image_quality_preset
 
         quality = get_image_quality_preset(key)
@@ -4083,6 +4289,188 @@ class AppState:
             self._select_shared_qwen_flux_pair(image_key=preset.key)
         self.model_status = f"Selected {quality.label} quality. Apply to use it."
         self.model_error = ""
+
+    def _drain_pipeline_test_progress_updates(self) -> None:
+        while True:
+            try:
+                task_id, label, fraction = self.pipeline_test_progress_updates.get_nowait()
+            except Empty:
+                break
+            if task_id != self.pipeline_test_task_id:
+                continue
+            self.pipeline_test_status = label
+            if fraction is None:
+                continue
+            self.pipeline_test_progress = max(float(self.pipeline_test_progress or 0.0), fraction)
+
+    def request_pipeline_health_test(self) -> bool:
+        """Queue a text-comprehension check and a small real image generation."""
+        from models.config import find_generation_pipeline_preset, load_global_config
+        from pipeline.model_lifecycle import lifecycle_state, runtime_config
+
+        self.load_model_settings()
+        if self.pipeline_test_task_id is not None:
+            self.pipeline_test_error = "A pipeline test is already queued or running."
+            return False
+        active_config = runtime_config()
+        active_pipeline = find_generation_pipeline_preset(active_config.llm, active_config.image_backend)
+        if active_pipeline is None:
+            self.pipeline_test_error = "The active model configuration is not a supported generation pipeline."
+            self.pipeline_test_status = ""
+            return False
+        saved_config = load_global_config()
+        saved_models_match = (
+            saved_config.llm.to_dict() == active_config.llm.to_dict()
+            and saved_config.image_backend.to_dict() == active_config.image_backend.to_dict()
+        )
+        if self.model_pipeline_key != active_pipeline.key or not saved_models_match:
+            self.pipeline_test_error = "Apply the selected pipeline and restart Napkin Art before testing it."
+            self.pipeline_test_status = ""
+            return False
+        if lifecycle_state() != "resident":
+            self.pipeline_test_error = "The active pipeline is not resident. Restart Napkin Art and retry."
+            self.pipeline_test_status = ""
+            return False
+
+        worker = self._ensure_generation_worker()
+        task = WorkerTask(
+            kind="pipeline_health_test",
+            payload={"pipeline_key": active_pipeline.key},
+            priority=TaskPriority.IMMEDIATE,
+            description=f"Test {active_pipeline.label}",
+        )
+        self.pipeline_test_task_id = worker.submit(task)
+        self.pipeline_test_progress = 0.0
+        self.pipeline_test_status = "Queued pipeline test"
+        self.pipeline_test_error = ""
+        self.pipeline_test_result = None
+        worker.start()
+        return True
+
+    @staticmethod
+    def _validate_pipeline_test_text(output: str) -> None:
+        from pipeline.llm import extract_json_object
+
+        try:
+            payload = extract_json_object(output)
+        except ValueError as exc:
+            raise RuntimeError("Text model did not return the requested JSON object.") from exc
+        subject = str(payload.get("subject") or "").casefold()
+        carried_object = str(payload.get("object") or "").casefold()
+        setting = str(payload.get("setting") or "").casefold()
+        if "fox" not in subject or "key" not in carried_object or "bridge" not in setting:
+            raise RuntimeError("Text model missed required details in the comprehension check.")
+
+    def _run_pipeline_health_test_task(self, task: WorkerTask) -> PipelineHealthTestResult:
+        from models.config import find_generation_pipeline_preset, get_generation_pipeline_preset, napkin_art_home
+        from pipeline.generation import generate_preview_to_file
+        from pipeline.image_backend import validate_generated_image
+        from pipeline.llm import cached_text_llm
+        from pipeline.model_lifecycle import runtime_config
+
+        config = runtime_config()
+        active_pipeline = find_generation_pipeline_preset(config.llm, config.image_backend)
+        requested_key = str(task.payload.get("pipeline_key") or "") if isinstance(task.payload, dict) else ""
+        if active_pipeline is None or requested_key != active_pipeline.key:
+            raise RuntimeError("The active pipeline changed before its health test started.")
+        preset = get_generation_pipeline_preset(requested_key)
+        if preset is None:
+            raise RuntimeError(f"Unknown generation pipeline: {requested_key}")
+
+        def text_progress(current: int, total: int) -> None:
+            fraction = 0.3 * max(0.0, min(float(current) / float(max(1, total)), 1.0))
+            self.pipeline_test_progress_updates.put((task.task_id, "Testing text comprehension", fraction))
+
+        self.pipeline_test_progress_updates.put((task.task_id, "Testing text comprehension", 0.02))
+        llm = cached_text_llm(config.llm)
+        text_started = time.perf_counter()
+        text_output = llm.complete(
+            (
+                "Read this scene: A red fox carrying a brass key crosses a snowy stone bridge at dawn. "
+                "Return one compact JSON object with exactly these keys: subject, object, setting. "
+                "Use short literal phrases from the scene."
+            ),
+            system_prompt="Follow the requested output format exactly. Return JSON only.",
+            max_tokens=64,
+            temperature=0.0,
+            thinking=False,
+            progress_callback=text_progress,
+        )
+        text_seconds = time.perf_counter() - text_started
+        self._validate_pipeline_test_text(text_output)
+        completion_stats = getattr(llm, "last_completion_stats", None)
+        text_tokens_per_second = float(getattr(completion_stats, "tokens_per_second", 0.0) or 0.0)
+        self.pipeline_test_progress_updates.put((task.task_id, "Text passed; testing image generation", 0.32))
+
+        def image_progress(progress: ImageProgress) -> None:
+            if progress.phase == "done":
+                fraction = 1.0
+            elif progress.phase == "save":
+                fraction = 0.97
+            elif progress.fraction is not None:
+                fraction = 0.35 + 0.6 * progress.fraction
+            else:
+                fraction = 0.35
+            self.pipeline_test_progress_updates.put((task.task_id, progress.label, fraction))
+
+        image_path = napkin_art_home() / "diagnostics" / "pipeline-health.png"
+        image_started = time.perf_counter()
+        generate_preview_to_file(
+            prompt=(
+                "A red fox carrying a brass key crosses a snow-covered stone bridge at dawn, "
+                "full body in motion, bridge and winter landscape clearly visible, cinematic storybook illustration."
+            ),
+            seed=1847,
+            output_path=image_path,
+            width=512,
+            height=512,
+            steps=preset.health_test_steps,
+            progress_callback=image_progress,
+            sampler="res_multistep",
+        )
+        image_seconds = time.perf_counter() - image_started
+        with Image.open(image_path) as generated:
+            image_stats = validate_generated_image(generated, backend_name=preset.label)
+        return PipelineHealthTestResult(
+            pipeline_key=preset.key,
+            text_output=text_output,
+            text_seconds=text_seconds,
+            text_tokens_per_second=text_tokens_per_second,
+            image_path=image_path,
+            image_seconds=image_seconds,
+            image_stats=image_stats,
+        )
+
+    def _handle_pipeline_health_test_result(
+        self,
+        task_id: str,
+        payload: object,
+        error: str | None,
+    ) -> None:
+        if task_id != self.pipeline_test_task_id:
+            return
+        self.pipeline_test_task_id = None
+        self.pipeline_test_progress = None
+        if error:
+            self.pipeline_test_result = None
+            self.pipeline_test_error = error
+            self.pipeline_test_status = "Pipeline test failed"
+            return
+        if not isinstance(payload, PipelineHealthTestResult):
+            self.pipeline_test_result = None
+            self.pipeline_test_error = "Pipeline test returned an invalid result."
+            self.pipeline_test_status = "Pipeline test failed"
+            return
+        self.pipeline_test_result = payload
+        self.pipeline_test_error = ""
+        speed = (
+            f" at {payload.text_tokens_per_second:.1f} tok/s"
+            if payload.text_tokens_per_second > 0
+            else ""
+        )
+        self.pipeline_test_status = (
+            f"Passed: text {payload.text_seconds:.1f}s{speed}; image {payload.image_seconds:.1f}s"
+        )
 
     def apply_model_settings(self) -> bool:
         from models.config import (
@@ -4121,13 +4509,14 @@ class AppState:
                 endpoint_url=config.image_backend.endpoint_url,
                 api_key=config.image_backend.api_key,
             )
+            config.pipeline_key = self.model_pipeline_key if self.model_pipeline_key != "custom" else None
             save_global_config(config)
             self.model_llm_n_ctx = n_ctx
             self.model_llm_n_gpu_layers = n_gpu_layers
             self.backend_label = self._load_backend_label()
             self.model_settings_loaded = False
             self.load_model_settings(force=True)
-            self.model_status = "Model settings saved. Restart Napkin Art to use them."
+            self.model_status = "Pipeline settings saved. Restart Napkin Art to use them."
             self.model_error = ""
             return True
         except Exception as exc:
@@ -5170,6 +5559,35 @@ def _character_panel(state: AppState, width: float) -> None:
     changed = changed or edited
     edited, character.skin_tone = _input_labeled("Skin tone", character.skin_tone, width, "character_skin_tone")
     changed = changed or edited
+    imgui.spacing()
+    imgui.text("Body traits")
+    imgui.text_disabled("Stable silhouette and distinctive physical features used in every scene.")
+    build_labels = dict(CHARACTER_BODY_BUILD_OPTIONS)
+    current_build_label = build_labels.get(character.body_build, character.body_build.title() or "Not set")
+    imgui.text_disabled("Build")
+    imgui.set_next_item_width(width)
+    if imgui.begin_combo("##character_body_build", current_build_label):
+        for build_key, build_label in CHARACTER_BODY_BUILD_OPTIONS:
+            selected = character.body_build == build_key
+            clicked, _ = imgui.selectable(build_label, selected)
+            if clicked:
+                character.body_build = build_key
+                changed = True
+            if selected:
+                imgui.set_item_default_focus()
+        imgui.end_combo()
+    edited, character.body_features = _input_multiline_labeled(
+        "Body features",
+        character.body_features,
+        width,
+        68,
+        "character_body_features",
+    )
+    changed = changed or edited
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("Stable visible traits such as a hooked left hand, muscular legs, or broad shoulders.")
+    imgui.spacing()
+    imgui.text("Face and hair")
     edited, character.hair = _input_multiline_labeled("Hair", character.hair, width, 58, "character_hair")
     changed = changed or edited
     edited, character.eye_color = _input_labeled("Eye color", character.eye_color, width, "character_eye_color")
@@ -5287,14 +5705,16 @@ def _model_name(path_value: str | None) -> str:
 
 def _models_used_text() -> str:
     try:
-        from models.config import global_config_path, load_global_config
+        from models.config import find_generation_pipeline_preset, global_config_path, load_global_config
         from pipeline.model_lifecycle import lifecycle_state, runtime_config
 
         config = runtime_config()
         saved_config = load_global_config()
+        pipeline = find_generation_pipeline_preset(config.llm, config.image_backend)
         lines = [
             f"Config: {_display_path(str(global_config_path()))}",
             f"Lifecycle: {lifecycle_state()}",
+            f"Pipeline: {pipeline.label if pipeline else 'custom / unsupported'}",
             f"LLM backend: {config.llm.backend}",
             f"LLM model: {_model_name(config.llm.model_path)}",
             f"LLM path: {_display_path(config.llm.model_path)}",
@@ -5311,7 +5731,7 @@ def _models_used_text() -> str:
             )
         if saved_config.to_dict() != config.to_dict():
             lines.append("Pending model settings: saved; restart required")
-        lines.append("Execution: GPU only; CPU/offload fallback disabled")
+        lines.append("Execution: resident GPU pipeline; CPU/offload fallback disabled")
         return "\n".join(lines)
     except Exception as exc:
         return f"Could not read model config: {exc}"
@@ -5321,198 +5741,79 @@ def _path_exists(path_value: str | None) -> bool:
     return bool(path_value) and Path(path_value).expanduser().exists()
 
 
-def _path_state_text(path_value: str | None) -> str:
-    if not path_value:
-        return "not set"
-    return "installed" if _path_exists(path_value) else "missing"
-
-
 def _path_state_color(path_value: str | None) -> tuple[float, float, float, float]:
     if _path_exists(path_value):
         return (0.45, 0.76, 0.65, 1.0)
     return (0.85, 0.45, 0.30, 1.0)
 
 
-def _browse_model_path(title: str, folders: bool, filetypes: list[tuple[str, str]] | None = None) -> str | None:
-    root = None
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        if folders:
-            selected = filedialog.askdirectory(title=title)
-        else:
-            selected = filedialog.askopenfilename(title=title, filetypes=filetypes or [("All files", "*.*")])
-    except Exception:
-        return None
-    finally:
-        if root is not None:
-            root.destroy()
-    return selected or None
-
-
-def _model_preset_row(
-    selected_key: str,
-    key: str,
-    label: str,
-    path_value: str | None,
-    width: float,
-    row_id: str,
-) -> bool:
-    selected = selected_key == key
-    button_w = max(150.0, width - 86.0)
-    prefix = "> " if selected else "  "
-    clicked = imgui.button(f"{prefix}{label}##{row_id}_{key}", ImVec2(button_w, 26.0))
-    imgui.same_line()
-    imgui.text_colored(_path_state_color(path_value), _path_state_text(path_value))
-    if imgui.is_item_hovered() and path_value:
-        imgui.set_tooltip(_display_path(path_value))
-    return clicked
-
-
-def _mark_custom_if_changed(state: AppState, changed: bool, target: str) -> None:
-    if not changed:
-        return
-    if target == "llm":
-        state.model_llm_key = "custom"
-    else:
-        state.model_image_key = "custom"
-        state.model_image_quality_key = "custom"
-    state.model_status = "Edited. Apply to use these settings."
-    state.model_error = ""
-
-
 def _model_settings_panel(state: AppState, width: float) -> None:
     state.load_model_settings()
-    from models.config import IMAGE_MODEL_PRESETS, IMAGE_QUALITY_PRESETS, LLM_MODEL_PRESETS, global_config_path
+    from models.config import GENERATION_PIPELINE_PRESETS, generation_pipeline_configs, global_config_path
 
-    imgui.text_disabled("Select Models")
+    imgui.text_disabled("Generation pipeline")
     imgui.text_disabled(f"Config: {_display_path(str(global_config_path()))}")
-    imgui.spacing()
-
-    imgui.text("LLM")
-    llm_list_h = min(150.0, max(86.0, len(LLM_MODEL_PRESETS) * 30.0 + 8.0))
-    imgui.begin_child("LLMModelPresetList", ImVec2(width, llm_list_h), True)
-    for preset in LLM_MODEL_PRESETS:
-        if _model_preset_row(state.model_llm_key, preset.key, preset.label, preset.model_path, width - 16.0, "llm"):
-            state.select_llm_model_preset(preset.key)
-    imgui.end_child()
-
-    changed, state.model_llm_backend = _input_labeled("LLM backend", state.model_llm_backend, width, "model_llm_backend")
-    _mark_custom_if_changed(state, changed, "llm")
-    imgui.text_disabled("LLM path")
-    browse_w = 72.0
-    imgui.set_next_item_width(max(120.0, width - browse_w - 8.0))
-    changed, state.model_llm_path = imgui.input_text("##model_llm_path", state.model_llm_path)
-    _mark_custom_if_changed(state, changed, "llm")
-    imgui.same_line()
-    if imgui.button("Browse##model_llm_browse", ImVec2(browse_w, 0.0)):
-        selected = _browse_model_path("Select LLM GGUF model", False, [("GGUF models", "*.gguf"), ("All files", "*.*")])
-        if selected:
-            state.model_llm_path = selected
-            _mark_custom_if_changed(state, True, "llm")
-    imgui.text_colored(_path_state_color(state.model_llm_path), f"Path: {_path_state_text(state.model_llm_path)}")
-
-    imgui.text_disabled("Context")
-    imgui.set_next_item_width(92.0)
-    changed, state.model_llm_n_ctx = imgui.input_int("##model_llm_n_ctx", state.model_llm_n_ctx)
-    _mark_custom_if_changed(state, changed, "llm")
-    imgui.same_line()
-    imgui.text_disabled("GPU layers")
-    imgui.same_line()
-    imgui.set_next_item_width(76.0)
-    changed, state.model_llm_n_gpu_layers = imgui.input_int("##model_llm_n_gpu_layers", state.model_llm_n_gpu_layers)
-    _mark_custom_if_changed(state, changed, "llm")
-
-    imgui.spacing()
-    imgui.text("Image")
-    imgui.text_disabled("Quality")
-    quality_count = max(1, len(IMAGE_QUALITY_PRESETS))
-    quality_button_w = max(74.0, (width - 8.0 * (quality_count - 1)) / quality_count)
-    for index, quality in enumerate(IMAGE_QUALITY_PRESETS):
-        selected = state.model_image_quality_key == quality.key
-        prefix = "> " if selected else ""
-        if imgui.button(f"{prefix}{quality.label}##image_quality_{quality.key}", ImVec2(quality_button_w, 28.0)):
-            state.select_image_quality_preset(quality.key)
-        if imgui.is_item_hovered():
-            imgui.set_tooltip(quality.description)
-        if index < quality_count - 1:
-            imgui.same_line()
-    if state.model_image_quality_key == "custom":
-        imgui.text_disabled("Custom")
-
-    image_list_h = min(180.0, max(92.0, len(IMAGE_MODEL_PRESETS) * 30.0 + 8.0))
-    imgui.begin_child("ImageModelPresetList", ImVec2(width, image_list_h), True)
-    for preset in IMAGE_MODEL_PRESETS:
-        if _model_preset_row(state.model_image_key, preset.key, preset.label, preset.model_path, width - 16.0, "image"):
-            state.select_image_model_preset(preset.key)
-    imgui.end_child()
-
-    changed, state.model_image_backend = _input_labeled(
-        "Image backend",
-        state.model_image_backend,
-        width,
-        "model_image_backend",
+    imgui.text_wrapped(
+        "Each supported pipeline pairs a capable generative LLM with an image model and keeps both resident."
     )
-    _mark_custom_if_changed(state, changed, "image")
-
-    imgui.text_disabled("Image model path")
-    file_w = 52.0
-    imgui.set_next_item_width(max(120.0, width - browse_w - file_w - 16.0))
-    changed, state.model_image_path = imgui.input_text("##model_image_path", state.model_image_path)
-    _mark_custom_if_changed(state, changed, "image")
-    imgui.same_line()
-    if imgui.button("Folder##model_image_browse_folder", ImVec2(browse_w, 0.0)):
-        selected = _browse_model_path("Select image model folder", True)
-        if selected:
-            state.model_image_path = selected
-            _mark_custom_if_changed(state, True, "image")
-    imgui.same_line()
-    if imgui.button("File##model_image_browse_file", ImVec2(file_w, 0.0)):
-        selected = _browse_model_path(
-            "Select image model checkpoint",
-            False,
-            [("Safetensors checkpoints", "*.safetensors"), ("All files", "*.*")],
+    imgui.spacing()
+    for preset in GENERATION_PIPELINE_PRESETS:
+        llm, image = generation_pipeline_configs(preset)
+        required_paths = list(
+            dict.fromkeys(path for path in (llm.model_path, image.model_path, image.transformer_path) if path)
         )
-        if selected:
-            state.model_image_path = selected
-            _mark_custom_if_changed(state, True, "image")
-    imgui.text_colored(_path_state_color(state.model_image_path), f"Path: {_path_state_text(state.model_image_path)}")
-
-    imgui.text_disabled("Transformer path")
-    imgui.set_next_item_width(max(120.0, width - browse_w - 8.0))
-    changed, state.model_transformer_path = imgui.input_text("##model_transformer_path", state.model_transformer_path)
-    _mark_custom_if_changed(state, changed, "image")
-    imgui.same_line()
-    if imgui.button("Browse##model_transformer_browse", ImVec2(browse_w, 0.0)):
-        selected = _browse_model_path("Select transformer folder", True)
-        if selected:
-            state.model_transformer_path = selected
-            _mark_custom_if_changed(state, True, "image")
-    if state.model_transformer_path:
-        imgui.text_colored(
-            _path_state_color(state.model_transformer_path),
-            f"Transformer: {_path_state_text(state.model_transformer_path)}",
-        )
-    else:
-        imgui.text_disabled("Transformer: not set")
+        missing_paths = [path for path in required_paths if not _path_exists(path)]
+        selected = state.model_pipeline_key == preset.key
+        prefix = "> " if selected else "  "
+        if imgui.button(f"{prefix}{preset.label}##pipeline_{preset.key}", ImVec2(max(180.0, width - 90.0), 28.0)):
+            state.select_generation_pipeline_preset(preset.key)
+        imgui.same_line()
+        if missing_paths:
+            imgui.text_colored(_path_state_color(missing_paths[0]), "missing")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Missing: " + ", ".join(_display_path(path) for path in missing_paths))
+        else:
+            imgui.text_colored((0.45, 0.76, 0.65, 1.0), "installed")
+        imgui.text_wrapped(preset.description)
+        imgui.text_disabled(f"Text: {_model_name(llm.model_path)} ({llm.n_ctx // 1024}K context)")
+        imgui.text_disabled(f"Image: {_model_name(image.model_path)}")
+        imgui.text_disabled(f"Hardware: {preset.hardware}")
+        imgui.text_disabled("Includes: " + ", ".join(preset.capabilities))
+        imgui.spacing()
 
     imgui.spacing()
-    imgui.text_disabled("Apply saves model settings for the next launch; active model memory is not changed.")
-    if imgui.button("Apply Models##model_apply", ImVec2(116.0, 30.0)):
+    imgui.text_disabled("Apply saves the complete pipeline for the next launch; active model memory is not changed.")
+    if imgui.button("Apply Pipeline##model_apply", ImVec2(128.0, 30.0)):
         state.apply_model_settings()
     imgui.same_line()
     if imgui.button("Reload##model_reload", ImVec2(82.0, 30.0)):
         state.load_model_settings(force=True)
-        state.model_status = "Reloaded saved model settings."
+        state.model_status = "Reloaded saved pipeline settings."
         state.model_error = ""
     if state.model_error:
         imgui.text_colored((0.85, 0.24, 0.18, 1.0), state.model_error[:160])
     elif state.model_status:
         imgui.text_colored((0.45, 0.76, 0.65, 1.0), state.model_status[:160])
+
+    imgui.spacing()
+    imgui.text_disabled("Pipeline health test")
+    imgui.text_wrapped(
+        "Tests the already-resident pipeline with a structured reading task and a 512 x 512 image. "
+        "It does not load, unload, or replace models."
+    )
+    imgui.begin_disabled(state.pipeline_test_task_id is not None)
+    if imgui.button("Test Active Pipeline##pipeline_test", ImVec2(164.0, 30.0)):
+        state.request_pipeline_health_test()
+    imgui.end_disabled()
+    if state.pipeline_test_progress is not None:
+        fraction = max(0.0, min(state.pipeline_test_progress, 1.0))
+        imgui.progress_bar(fraction, ImVec2(width, 18.0), f"{int(fraction * 100):d}%")
+    if state.pipeline_test_error:
+        imgui.text_colored((0.85, 0.24, 0.18, 1.0), state.pipeline_test_error[:200])
+    elif state.pipeline_test_status:
+        imgui.text_colored((0.45, 0.76, 0.65, 1.0), state.pipeline_test_status[:200])
+    if state.pipeline_test_result is not None:
+        imgui.text_disabled(f"Diagnostic image: {_display_path(str(state.pipeline_test_result.image_path))}")
 
 
 def _project_generation_settings_panel(state: AppState, width: float) -> None:
@@ -5609,7 +5910,7 @@ def _settings_panel(state: AppState) -> None:
     width = max(220.0, imgui.get_content_region_avail().x - 8.0)
     _project_generation_settings_panel(state, width)
     imgui.spacing()
-    imgui.text_disabled("Models")
+    imgui.text_disabled("Active pipeline")
     _wrapped_panel("##models_used", _models_used_text(), ImVec2(width, 152), muted=False)
     imgui.spacing()
     _model_settings_panel(state, width)
@@ -5892,15 +6193,18 @@ def _right_bible_panel(state: AppState, height: float) -> None:
     imgui.begin_child("RightBiblePanel", ImVec2(340, height), True)
     imgui.text("Bible")
     imgui.same_line()
-    if imgui.button("Analyze", ImVec2(78, 26)):
+    analyzing = state.bible_analysis_task_id is not None
+    imgui.begin_disabled(analyzing)
+    if imgui.button("Analyzing..." if analyzing else "Analyze", ImVec2(92 if analyzing else 78, 26)):
         state.analyze_bible_from_ui()
+    imgui.end_disabled()
     _hint_marker("bible_analyze")
-    if state.bible_status:
+    if state.bible_status and not analyzing:
         imgui.text_disabled(state.bible_status)
     imgui.separator()
     width = max(220.0, imgui.get_content_region_avail().x - 8.0)
-    if state.bible_analysis_task_id is not None:
-        imgui.text_disabled("Analyzing manuscript...")
+    if analyzing:
+        _bible_analysis_progress_panel(state, width)
         imgui.spacing()
     if state.right_tool == "snapshot":
         _snapshot_panel(state, width)
@@ -5922,8 +6226,8 @@ def _right_toolbar(state: AppState, height: float) -> None:
     imgui.end_child()
 
 
-def _push_workflow_loaded_style(loaded: bool) -> int:
-    if not loaded:
+def _push_workflow_recommended_style(recommended: bool) -> int:
+    if not recommended:
         return 0
     imgui.push_style_color(imgui.Col_.button.value, (0.15, 0.36, 0.33, 1.0))
     imgui.push_style_color(imgui.Col_.button_hovered.value, (0.20, 0.45, 0.41, 1.0))
@@ -5932,54 +6236,59 @@ def _push_workflow_loaded_style(loaded: bool) -> int:
     return 4
 
 
-def _pop_workflow_loaded_style(count: int) -> None:
+def _pop_workflow_recommended_style(count: int) -> None:
     for _ in range(count):
         imgui.pop_style_color()
 
 
-def _workflow_button(label: str, button_id: str, size: ImVec2, loaded: bool, tooltip: str, model_label: str = "") -> bool:
-    pushed = _push_workflow_loaded_style(loaded)
+def _workflow_button(
+    label: str,
+    button_id: str,
+    size: ImVec2,
+    recommended: bool,
+    tooltip: str,
+) -> bool:
+    pushed = _push_workflow_recommended_style(recommended)
     clicked = imgui.button(f"{label}##{button_id}", size)
-    _pop_workflow_loaded_style(pushed)
+    _pop_workflow_recommended_style(pushed)
     if imgui.is_item_hovered():
-        if model_label:
-            residency = "resident" if loaded else "not resident"
-            imgui.set_tooltip(f"{tooltip}\n{model_label}: {residency}.")
-        else:
-            imgui.set_tooltip(tooltip)
+        guidance = "\nRecommended next step." if recommended else ""
+        imgui.set_tooltip(tooltip + guidance)
     return clicked
 
 
 def _workflow_bar(state: AppState, width: float) -> None:
     imgui.begin_child("WorkflowBar", ImVec2(width, 42.0), True)
     button_w = 104.0
-    llm_loaded, image_loaded = state.model_residency()
+    recommended_step = state.recommended_workflow_step()
     if _workflow_button(
         "Load Text",
         "workflow_load_text",
         ImVec2(button_w, 28),
-        False,
+        recommended_step == "load_text",
         "Reload input.txt and open the manuscript pane.",
     ):
         state.load_input_text_step()
     imgui.same_line()
-    if _workflow_button(
-        "Analyze",
+    analyzing = state.bible_analysis_task_id is not None
+    imgui.begin_disabled(analyzing)
+    analyze_clicked = _workflow_button(
+        "Analyzing..." if analyzing else "Analyze",
         "workflow_analyze",
         ImVec2(button_w, 28),
-        llm_loaded,
+        recommended_step == "analyze",
         "Read the manuscript and populate setting, characters, and locations.",
-        "Text parser LLM",
-    ):
+    )
+    imgui.end_disabled()
+    if analyze_clicked:
         state.analyze_bible_from_ui()
     imgui.same_line()
     if _workflow_button(
         "Segment",
         "workflow_segment",
         ImVec2(button_w, 28),
-        llm_loaded,
+        recommended_step == "segment",
         "Clear the current chapter's scenes and rebuild stable vignettes.",
-        "Text parser LLM",
     ):
         state.request_resegment_current_chapter()
     imgui.same_line()
@@ -5987,9 +6296,8 @@ def _workflow_bar(state: AppState, width: float) -> None:
         "Parse",
         "workflow_parse",
         ImVec2(button_w, 28),
-        llm_loaded,
+        recommended_step == "parse",
         "Write scene blurbs and prompts for the current chapter.",
-        "Text parser LLM",
     ):
         state.request_parse_current_chapter()
     imgui.same_line()
@@ -5997,9 +6305,8 @@ def _workflow_bar(state: AppState, width: float) -> None:
         "Image Gen",
         "workflow_image_gen",
         ImVec2(button_w, 28),
-        image_loaded,
+        recommended_step == "image_gen",
         "Generate missing images from existing scene prompts.",
-        "Image backend",
     ):
         state.generate_current_chapter_images()
     imgui.end_child()
@@ -6135,6 +6442,12 @@ def _version_nav(state: AppState, width: float) -> None:
 
 
 def _generation_progress(state: AppState) -> None:
+    if state.bible_analysis_task_id is not None:
+        _bible_analysis_progress_panel(
+            state,
+            max(120.0, imgui.get_content_region_avail().x),
+        )
+        return
     active, queued = state._queue_counts()
     segmenting = bool(state.segment_task_chapters)
     if active is None and queued == 0 and not segmenting:
@@ -6181,6 +6494,21 @@ def _generation_progress(state: AppState) -> None:
             2.5,
         )
     imgui.dummy(ImVec2(width, 10.0))
+
+
+def _bible_analysis_progress_panel(state: AppState, width: float) -> None:
+    progress = state.bible_analysis_progress
+    label = progress.label if progress is not None else "Preparing manuscript analysis"
+    _draw_startup_spinner(7.0)
+    imgui.same_line()
+    imgui.text_wrapped(label)
+    if progress is not None and progress.detail.strip():
+        imgui.text_wrapped(progress.detail.strip())
+    fraction = progress.fraction if progress is not None else None
+    if fraction is None:
+        fraction = 0.0
+    overlay = f"{round(fraction * 100):d}%"
+    imgui.progress_bar(fraction, ImVec2(max(120.0, width), 18.0), overlay)
 
 
 def _image_prompt_label(vignette: VignetteView, has_image: bool) -> str:
@@ -6374,9 +6702,15 @@ def _reparse_confirmation_modal(state: AppState) -> None:
         imgui.separator()
         imgui.text_wrapped(
             "Parse again from the source and Bible, replacing its LLM-authored scene blurbs, prompts, and motion "
-            "directions? Existing generated text will not be reused as input. Manual prompts and locked vignettes "
-            "will be preserved."
+            "directions? Existing generated text will not be reused as input. By default, manual prompts and prompts "
+            "in locked scenes are preserved."
         )
+        _, state.reparse_clear_protected_prompts = imgui.checkbox(
+            "Also replace manual prompts and prompts in locked scenes",
+            state.reparse_clear_protected_prompts,
+        )
+        if state.reparse_clear_protected_prompts:
+            imgui.text_disabled("Locked scenes remain locked; only their generated text is replaced.")
         imgui.spacing()
         if imgui.button("Reparse", ImVec2(110, 32)):
             state.confirm_reparse_current_chapter()

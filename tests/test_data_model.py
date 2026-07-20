@@ -72,6 +72,7 @@ from bible.vignette import (
     save_vignettes,
 )
 from models.config import (
+    GENERATION_PIPELINE_PRESETS,
     IMAGE_MODEL_PRESETS,
     IMAGE_QUALITY_PRESETS,
     LLM_MODEL_PRESETS,
@@ -83,8 +84,10 @@ from models.config import (
     LlmConfig,
     find_image_model_preset,
     find_image_quality_preset,
+    find_generation_pipeline_preset,
     find_llm_preset,
     get_image_model_preset,
+    generation_pipeline_configs,
     load_global_config,
     save_global_config,
     uses_shared_flux2_qwen,
@@ -264,6 +267,8 @@ class DataModelTests(unittest.TestCase):
                         approximate_age="early 40s",
                         race_or_ethnicity="Mediterranean",
                         skin_tone="warm olive skin",
+                        body_build="wide",
+                        body_features="powerful legs, hooked left hand",
                         hair="black wavy bob with a silver temple streak",
                         eye_color="dark hazel",
                         facial_features="long oval face, heavy brows, aquiline nose",
@@ -299,6 +304,11 @@ class DataModelTests(unittest.TestCase):
             self.assertEqual(loaded.world_setting.art_style, "ink-and-watercolor book plates")
             self.assertEqual(loaded.characters["elena"].appearance_history[0].change, "No ring.")
             self.assertEqual(loaded.characters["elena"].approximate_age, "early 40s")
+            self.assertEqual(loaded.characters["elena"].body_build, "wide")
+            self.assertEqual(loaded.characters["elena"].body_features, "powerful legs, hooked left hand")
+            self.assertIn("broad build", loaded.characters["elena"].appearance_prompt())
+            self.assertIn("hooked left hand", loaded.characters["elena"].appearance_prompt())
+            self.assertNotIn("hooked left hand", loaded.characters["elena"].appearance_prompt(include_body=False))
             self.assertIn("dark hazel eyes", loaded.characters["elena"].appearance_prompt())
             self.assertIn("aquiline nose", loaded.characters["elena"].appearance_prompt())
             self.assertEqual(loaded.locations["home"].type, "Interior")
@@ -317,6 +327,22 @@ class DataModelTests(unittest.TestCase):
             history = load_bible_history(folder)
             self.assertEqual(len(history), 1)
             self.assertEqual(history[0].entity_id, "elena")
+
+    def test_character_load_repairs_legacy_stringified_visual_lists(self) -> None:
+        character = Character.from_dict(
+            {
+                "id": "elena",
+                "display_name": "Elena",
+                "hair": '["black hair", "shoulder-length waves"]',
+                "facial_features": "['angular face', 'small cheek scar']",
+                "prompt_tokens": '["direct gaze", "silver earrings"]',
+            }
+        )
+
+        self.assertEqual(character.hair, "black hair, shoulder-length waves")
+        self.assertEqual(character.facial_features, "angular face, small cheek scar")
+        self.assertEqual(character.prompt_tokens, "direct gaze, silver earrings")
+        self.assertNotIn("[", character.appearance_prompt())
 
     def test_vignettes_round_trip_dirty_and_versions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -861,6 +887,7 @@ class DataModelTests(unittest.TestCase):
                 self.assertEqual(loaded.image_backend.type, "api")
                 self.assertEqual(loaded.image_backend.transformer_path, "C:/models/flux-transformer-qint8")
                 self.assertEqual(loaded.image_backend.endpoint_url, "https://api.example.test")
+                self.assertIsNone(loaded.pipeline_key)
                 self.assertEqual(loaded.ui.text_scale, 1.25)
             finally:
                 if old_home is None:
@@ -889,6 +916,16 @@ class DataModelTests(unittest.TestCase):
         self.assertEqual(image_preset.backend_type, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
         self.assertIn("flux2-klein-base-9b-fp8", image_preset.model_path)
         self.assertIn("flux2-klein-9b", image_preset.transformer_path)
+
+    def test_generation_pipeline_presets_resolve_to_complete_shared_pairs(self) -> None:
+        self.assertEqual({preset.quality_key for preset in GENERATION_PIPELINE_PRESETS}, {"low", "high"})
+        for preset in GENERATION_PIPELINE_PRESETS:
+            llm, image = generation_pipeline_configs(preset)
+
+            self.assertTrue(uses_shared_flux2_qwen(llm, image))
+            self.assertEqual(find_generation_pipeline_preset(llm, image), preset)
+            self.assertTrue(preset.capabilities)
+            self.assertGreater(preset.health_test_steps, 0)
 
     def test_shared_qwen_default_presets_pair_the_same_component_folder(self) -> None:
         llm_preset = next(preset for preset in LLM_MODEL_PRESETS if preset.key == "flux2-qwen3-8b-shared")

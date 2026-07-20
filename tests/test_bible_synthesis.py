@@ -6,6 +6,7 @@ from unittest.mock import patch
 from pipeline.bible_synthesis import (
     MAX_SYNTHESIZED_CHARACTERS,
     MAX_SYNTHESIZED_LOCATIONS,
+    _analysis_token_detail,
     analyze_bible,
     bible_from_payload,
     merge_bible_evidence,
@@ -16,6 +17,12 @@ from pipeline.bible_synthesis import (
 
 
 class BibleSynthesisTests(unittest.TestCase):
+    def test_analysis_token_detail_reports_rate_and_upper_bound_eta(self) -> None:
+        with patch("pipeline.bible_synthesis.time.monotonic", return_value=10.0):
+            detail = _analysis_token_detail(250, 1000, 750, started_at=5.0)
+
+        self.assertEqual(detail, "250/1000 tokens - 50.0 tok/s - ETA up to 15s")
+
     def test_bible_from_payload_normalizes_llm_entities(self) -> None:
         bible = bible_from_payload(
             {
@@ -62,6 +69,8 @@ class BibleSynthesisTests(unittest.TestCase):
                         "approximate_age": "late 30s",
                         "race_or_ethnicity": "Black British",
                         "skin_tone": "deep brown skin",
+                        "body_build": "slim",
+                        "body_features": "muscular legs, hooked left hand",
                         "hair": "black shoulder-length microbraids, center part",
                         "eye_color": "dark brown",
                         "facial_features": "oval face, high cheekbones, small scar through left eyebrow",
@@ -75,9 +84,77 @@ class BibleSynthesisTests(unittest.TestCase):
         mara = bible.characters["mara"]
         self.assertEqual(mara.approximate_age, "late 30s")
         self.assertEqual(mara.eye_color, "dark brown")
+        self.assertEqual(mara.body_build, "slim")
+        self.assertEqual(mara.body_features, "muscular legs, hooked left hand")
+        self.assertIn("slim build", mara.appearance_prompt())
+        self.assertIn("hooked left hand", mara.appearance_prompt())
         self.assertIn("black shoulder-length microbraids", mara.appearance_prompt())
         self.assertIn("small scar through left eyebrow", mara.appearance_prompt())
         self.assertIn("dark brown eyes", mara.appearance_prompt())
+
+    def test_bible_from_payload_flattens_structured_descriptions_into_plain_text(self) -> None:
+        bible = bible_from_payload(
+            {
+                "world_setting": {
+                    "prose_card": ["A cold harbor city.", "Wet stone streets."],
+                },
+                "characters": [
+                    {
+                        "id": "mara",
+                        "display_name": "Mara",
+                        "blurb": ["A harbor investigator.", "She moves with deliberate precision."],
+                        "body_build": ["slim"],
+                        "body_features": '["hooked left hand", "muscular legs"]',
+                        "hair": ["black", "shoulder-length microbraids"],
+                        "facial_features": {
+                            "face_shape": "oval",
+                            "marks": ["scar through left eyebrow", "faint freckles"],
+                        },
+                        "prompt_tokens": ["navy field coat", "direct gaze"],
+                    }
+                ],
+                "locations": [
+                    {
+                        "id": "harbor",
+                        "display_name": "Harbor",
+                        "physical": ["wet stone quay", "iron mooring rings"],
+                    }
+                ],
+            }
+        )
+
+        mara = bible.characters["mara"]
+        self.assertEqual(mara.body_build, "slim")
+        self.assertEqual(mara.body_features, "hooked left hand, muscular legs")
+        self.assertEqual(mara.hair, "black, shoulder-length microbraids")
+        self.assertIn("face shape: oval", mara.facial_features)
+        self.assertIn("marks: scar through left eyebrow, faint freckles", mara.facial_features)
+        self.assertEqual(mara.prompt_tokens, "navy field coat, direct gaze")
+        self.assertEqual(bible.locations["harbor"].physical, "wet stone quay, iron mooring rings")
+        self.assertNotIn("[", mara.appearance_prompt())
+        self.assertNotIn("{", mara.appearance_prompt())
+
+    def test_unstructured_build_is_preserved_as_a_body_feature(self) -> None:
+        bible = bible_from_payload(
+            {
+                "world_setting": {"prose_card": "A city."},
+                "characters": [
+                    {
+                        "id": "mara",
+                        "display_name": "Mara",
+                        "body_build": "top-heavy swimmer's frame",
+                        "body_features": "slightly stooped posture",
+                    }
+                ],
+            }
+        )
+
+        mara = bible.characters["mara"]
+        self.assertEqual(mara.body_build, "")
+        self.assertEqual(
+            mara.body_features,
+            "top-heavy swimmer's frame, slightly stooped posture",
+        )
 
     def test_representative_excerpts_cover_beginning_middle_and_end(self) -> None:
         text = " ".join(f"word{index}" for index in range(100))
@@ -113,6 +190,8 @@ class BibleSynthesisTests(unittest.TestCase):
                             "id": "roy",
                             "display_name": "Roy",
                             "aliases": ["the foreman"],
+                            "body_build": ["wide"],
+                            "body_features": ["powerful legs"],
                             "hair": ["short black hair"],
                             "facts": ["supervises the moving crew"],
                         }
@@ -140,6 +219,8 @@ class BibleSynthesisTests(unittest.TestCase):
             evidence["characters"][0]["facts"],
             ["supervises the moving crew", "speaks to Tara"],
         )
+        self.assertEqual(evidence["characters"][0]["body_build"], ["wide"])
+        self.assertEqual(evidence["characters"][0]["body_features"], ["powerful legs"])
 
     def test_bible_from_payload_skips_sentence_artifacts(self) -> None:
         bible = bible_from_payload(
@@ -241,6 +322,8 @@ class BibleSynthesisTests(unittest.TestCase):
                         "id": "mara",
                         "display_name": "Mara",
                         "approximate_age": "early 30s",
+                        "body_build": "wide",
+                        "body_features": "broad shoulders",
                         "hair": "long red hair",
                         "eye_color": "blue",
                         "facial_features": "square face, arched brows, dimpled chin",
@@ -254,6 +337,8 @@ class BibleSynthesisTests(unittest.TestCase):
         self.assertEqual(merged.characters["mara"].hair, "short black curls")
         self.assertEqual(merged.characters["mara"].eye_color, "hazel")
         self.assertEqual(merged.characters["mara"].approximate_age, "early 30s")
+        self.assertEqual(merged.characters["mara"].body_build, "wide")
+        self.assertEqual(merged.characters["mara"].body_features, "broad shoulders")
         self.assertIn("dimpled chin", merged.characters["mara"].facial_features)
 
     def test_analyze_bible_surfaces_llm_failure_without_fallback(self) -> None:
@@ -290,6 +375,40 @@ class BibleSynthesisTests(unittest.TestCase):
         self.assertEqual(bible.world_setting.period, "winter")
         self.assertIn("mara", bible.characters)
 
+    def test_bible_synthesis_emits_staged_token_progress(self) -> None:
+        class ProgressBibleLLM:
+            def complete(
+                self,
+                prompt: str,
+                system_prompt: str = "",
+                max_tokens: int = 512,
+                temperature: float = 0.2,
+                progress_callback=None,
+            ) -> str:
+                if progress_callback is not None:
+                    progress_callback(0, max_tokens)
+                    progress_callback(max_tokens // 2, max_tokens)
+                    progress_callback(max_tokens, max_tokens)
+                return (
+                    '{"world_setting":{"prose_card":"A lake city.","period":"winter"},'
+                    '"characters":[{"id":"mara","display_name":"Mara"}],"locations":[]}'
+                )
+
+        updates = []
+        with patch("pipeline.bible_synthesis.cached_text_llm", return_value=ProgressBibleLLM()):
+            synthesize_bible_with_llm(
+                "Mara crossed the lake city in winter.",
+                progress_callback=updates.append,
+            )
+
+        self.assertEqual(updates[0].phase, "bible_prepare")
+        self.assertTrue(any(update.phase == "bible_read" for update in updates))
+        self.assertTrue(any(update.phase == "bible_finalize" for update in updates))
+        self.assertEqual(updates[-1].phase, "bible_done")
+        self.assertEqual(updates[-1].fraction, 1.0)
+        fractions = [update.fraction for update in updates if update.fraction is not None]
+        self.assertEqual(fractions, sorted(fractions))
+
     def test_bible_synthesis_requests_specific_missing_character_appearance(self) -> None:
         class CapturingBibleLLM:
             prompt = ""
@@ -308,7 +427,8 @@ class BibleSynthesisTests(unittest.TestCase):
                     '{"world_setting":{"prose_card":"A harbor city."},'
                     '"characters":[{"id":"mara","display_name":"Mara",'
                     '"approximate_age":"late 30s","race_or_ethnicity":"Black British",'
-                    '"skin_tone":"deep brown","hair":"black shoulder-length microbraids",'
+                    '"skin_tone":"deep brown","body_build":"slim","body_features":"",'
+                    '"hair":"black shoulder-length microbraids",'
                     '"eye_color":"dark brown","facial_features":"oval face, high cheekbones",'
                     '"prompt_tokens":"late 30s, deep brown skin, black microbraids, dark brown eyes"}],'
                     '"locations":[]}'
@@ -320,6 +440,9 @@ class BibleSynthesisTests(unittest.TestCase):
 
         self.assertIn("Never write unspecified", llm.prompt)
         self.assertIn("race_or_ethnicity", llm.prompt)
+        self.assertIn("body_build", llm.prompt)
+        self.assertIn("slim, neutral, or wide", llm.prompt)
+        self.assertIn("do not invent them", llm.system_prompt.lower())
         self.assertIn("color, length, texture, and style", llm.prompt)
         self.assertIn("Do not rely on stereotypes", llm.system_prompt)
         self.assertEqual(bible.characters["mara"].approximate_age, "late 30s")
