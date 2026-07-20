@@ -60,6 +60,7 @@ from ui.app import (
     PreviewGenerationJob,
     PreviewGenerationResult,
     NapkinArtRuntime,
+    PipelineHealthTestResult,
     TextPrepFollowup,
     _begin_auto_height_child,
     _image_prompt_label,
@@ -77,6 +78,75 @@ STORYBOARD_PROJECT = ROOT / "samples" / "night_of_living_dead_storyboard"
 
 
 class AppStateTests(unittest.TestCase):
+    def test_workflow_recommendation_advances_through_project_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            vignette = VignetteView(
+                1,
+                "One visible scene.",
+                PENDING_SCENE_BLURB,
+                passage_prompt("One visible scene."),
+                "pending",
+                False,
+                False,
+            )
+            project = NapkinArtProjectView(
+                folder=folder,
+                name="Workflow Guidance",
+                mode="illustrate",
+                chapter_title="Chapter 1",
+                input_text="",
+                passages=[vignette.source_text],
+                vignettes=[vignette],
+                vignette_count=1,
+                bible=Bible(),
+            )
+            state = AppState(project=project, auto_queue_missing=False)
+
+            self.assertEqual(state.recommended_workflow_step(), "load_text")
+
+            state.project.input_text = vignette.source_text
+            self.assertEqual(state.recommended_workflow_step(), "analyze")
+
+            state.project.bible.world_setting.art_style = "watercolor book illustration"
+            state.project.bible.world_setting.palette = "muted ochre and blue"
+            self.assertEqual(state.recommended_workflow_step(), "analyze")
+
+            state.project.bible = self._minimal_bible()
+            self.assertEqual(state.recommended_workflow_step(), "segment")
+
+            save_vignettes(
+                [Vignette(id="ch01_v001", chapter=1, index=1, source_text=vignette.source_text)],
+                get_chapter_path(folder, 1),
+            )
+            self.assertEqual(state.recommended_workflow_step(), "parse")
+
+            vignette.blurb = "A lone figure crosses a plainly visible room."
+            vignette.image_prompt = "A lone figure crosses a stone room in a full composition."
+            vignette.animation_prompt = "Hold the camera steady while the figure takes one measured step."
+            vignette.prompt_manual = True
+            self.assertEqual(state.recommended_workflow_step(), "image_gen")
+
+            preview = folder / "preview.png"
+            Image.new("RGB", (16, 16), (40, 50, 60)).save(preview)
+            vignette.preview_path = preview
+            self.assertIsNone(state.recommended_workflow_step())
+
+            state.bible_analysis_task_id = "reanalyze"
+            self.assertEqual(state.recommended_workflow_step(), "analyze")
+            state.bible_analysis_task_id = None
+
+            state.segment_task_chapters["segment-task"] = 1
+            self.assertEqual(state.recommended_workflow_step(), "segment")
+            state.segment_task_chapters.clear()
+
+            state.text_prep_queued.add((1, 0))
+            self.assertEqual(state.recommended_workflow_step(), "parse")
+            state.text_prep_queued.clear()
+
+            state.generation_queued.add((1, 0))
+            self.assertEqual(state.recommended_workflow_step(), "image_gen")
+
     def test_ui_text_scale_is_clamped_and_persisted_globally(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             old_home = os.environ.get("NAPKIN_ART_HOME")
@@ -1791,6 +1861,73 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(state.project.vignettes[1].blurb, "Locked blurb.")
         self.assertEqual(saved[1].blurb, "Locked blurb.")
 
+    def test_reparse_can_replace_manual_prompts_and_prompts_in_locked_scenes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir) / "ui_project"
+            project_data = init_project_folder(folder, mode="illustrate")
+            project_data.chapter_map.append({"chapter": 1, "title": "Chapter 1", "folder": "ch01"})
+            save_project(project_data, folder)
+            (folder / "input.txt").write_text("One. Two.", encoding="utf-8")
+            save_vignettes(
+                [
+                    Vignette(
+                        id="ch01_v001",
+                        chapter=1,
+                        index=1,
+                        source_text="One.",
+                        blurb="Locked blurb.",
+                        image_prompt="locked manual prompt",
+                        animation_prompt="Locked motion.",
+                        locked=True,
+                        prompt_manual=True,
+                    ),
+                    Vignette(
+                        id="ch01_v002",
+                        chapter=1,
+                        index=2,
+                        source_text="Two.",
+                        blurb="Manual blurb.",
+                        image_prompt="unlocked manual prompt",
+                        animation_prompt="Manual motion.",
+                        prompt_manual=True,
+                    ),
+                ],
+                get_chapter_path(folder, 1),
+            )
+            state = AppState(project=load_project_view(folder), auto_queue_missing=False)
+            state.project.bible = Bible(
+                world_setting=WorldSetting(prose_card="A complete continuity setting.")
+            )
+            state.show_reparse_confirmation = True
+            state.reparse_clear_protected_prompts = True
+
+            self.assertTrue(state.confirm_reparse_current_chapter(start_worker=False))
+            saved = load_vignettes(get_chapter_path(folder, 1))
+            with state.generation_worker._tasks.mutex:
+                text_tasks = [
+                    queued.task
+                    for queued in state.generation_worker._tasks.queue
+                    if queued.task.kind == "chapter_text_prep"
+                ]
+
+        self.assertFalse(state.reparse_clear_protected_prompts)
+        self.assertEqual(state.text_prep_queued, {(1, 0), (1, 1)})
+        self.assertEqual(len(text_tasks), 1)
+        jobs = text_tasks[0].payload["job"].jobs
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(all(not job.preserve_prompt for job in jobs))
+        self.assertTrue(all(not job.prompt_manual for job in jobs))
+        self.assertEqual([job.fallback_prompt for job in jobs], [passage_prompt("One."), passage_prompt("Two.")])
+        self.assertTrue(all(vignette.blurb == PENDING_SCENE_BLURB for vignette in state.project.vignettes))
+        self.assertTrue(all(not vignette.prompt_manual for vignette in state.project.vignettes))
+        self.assertEqual(state.project.vignettes[0].image_prompt, passage_prompt("One."))
+        self.assertTrue(state.project.vignettes[0].locked)
+        self.assertEqual(state.prompt, passage_prompt("One."))
+        self.assertTrue(saved[0].locked)
+        self.assertFalse(saved[0].prompt_manual)
+        self.assertEqual(saved[0].image_prompt, passage_prompt("One."))
+        self.assertEqual(saved[0].blurb, PENDING_SCENE_BLURB)
+
     def test_vignette_word_count_handles_contractions_and_hyphens(self) -> None:
         self.assertEqual(_vignette_word_count("She can't leave the rain-soaked room."), 6)
 
@@ -2175,7 +2312,9 @@ class AppStateTests(unittest.TestCase):
             with patch("pipeline.worker.BackgroundWorker.start", lambda _worker: None):
                 state = AppState(project=project, auto_queue_missing=True)
 
-        self.assertEqual(state.bible_status, "analyzing")
+        self.assertEqual(state.bible_status, "Manuscript analysis queued")
+        self.assertEqual(state.bible_analysis_progress.fraction, 0.0)
+        self.assertEqual(state.bible_analysis_progress.detail, "Waiting for the text model")
         self.assertEqual(state.text_prep_queued, set())
         self.assertEqual(state.generation_queued, set())
         self.assertIsNotNone(state.generation_worker)
@@ -2201,6 +2340,47 @@ class AppStateTests(unittest.TestCase):
 
         self.assertEqual(state.right_tool, "world")
         analyze.assert_called_once_with(force=True, start_worker=False)
+
+    def test_bible_analysis_progress_updates_visible_state_and_never_moves_backward(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path(tempfile.gettempdir()),
+            name="Analysis progress",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="A stranger entered a room.",
+            passages=[],
+            vignettes=[],
+            vignette_count=0,
+            bible=Bible(),
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        state.bible_analysis_task_id = "analysis-task"
+        state.bible_analysis_progress = ImageProgress(
+            "bible_map",
+            "Reading manuscript excerpts",
+            current=45,
+            total=100,
+            detail="300/1000 tokens - 20.0 tok/s - ETA up to 35s",
+        )
+        state.bible_analysis_progress_updates.put(
+            (
+                "analysis-task",
+                ImageProgress(
+                    "bible_reduce",
+                    "Building the continuity Bible",
+                    current=40,
+                    total=100,
+                    detail="100/500 tokens - 20.0 tok/s - ETA up to 20s",
+                ),
+            )
+        )
+
+        state._drain_bible_analysis_progress_updates()
+
+        self.assertEqual(state.bible_analysis_progress.label, "Building the continuity Bible")
+        self.assertEqual(state.bible_analysis_progress.current, 45)
+        self.assertIn("ETA up to 20s", state.bible_analysis_progress.detail)
+        self.assertEqual(state.bible_status, "Building the continuity Bible")
 
     def test_analyze_does_not_queue_duplicate_while_analysis_is_active(self) -> None:
         project = NapkinArtProjectView(
@@ -3957,7 +4137,8 @@ class AppStateTests(unittest.TestCase):
                 self.assertEqual(saved.image_backend.model_path, "~/.napkin-art/models/flux2-klein-4b-int8")
                 self.assertEqual(saved.image_backend.transformer_path, "~/.napkin-art/models/flux2-klein-4b-components")
                 self.assertEqual(saved.llm.model_path, "~/.napkin-art/models/flux2-klein-4b-int8")
-                self.assertEqual(state.backend_label, "Low quality")
+                self.assertEqual(saved.pipeline_key, "flux2-klein-4b-qwen3-4b-int8")
+                self.assertEqual(state.backend_label, "Low - FLUX.2 4B + Qwen3 4B")
 
                 state.select_image_quality_preset("high")
                 self.assertEqual(state.model_image_quality_key, "high")
@@ -3965,6 +4146,122 @@ class AppStateTests(unittest.TestCase):
                 self.assertEqual(state.model_image_backend, SHARED_FLUX2_QWEN_IMAGE_BACKEND)
                 self.assertEqual(state.model_llm_key, "flux2-qwen3-8b-shared")
                 self.assertEqual(state.model_llm_backend, SHARED_FLUX2_QWEN_LLM_BACKEND)
+            finally:
+                if old_home is None:
+                    os.environ.pop("NAPKIN_ART_HOME", None)
+                else:
+                    os.environ["NAPKIN_ART_HOME"] = old_home
+
+    def test_pipeline_selection_updates_text_and_image_as_one_unit(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path.cwd(),
+            name="Pipeline Settings",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="A scene.",
+            passages=["A scene."],
+            vignettes=[VignetteView(1, "A scene.", "A scene.", "scene", "pending", False, False)],
+            vignette_count=1,
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+
+        state.select_generation_pipeline_preset("flux2-klein-base-9b-qwen3-8b-fp8")
+
+        self.assertEqual(state.model_pipeline_key, "flux2-klein-base-9b-qwen3-8b-fp8")
+        self.assertEqual(state.model_llm_key, "flux2-qwen3-8b-shared")
+        self.assertEqual(state.model_llm_n_ctx, 16384)
+        self.assertEqual(state.model_image_key, "flux2-klein-base-9b-shared-qwen")
+        self.assertEqual(state.model_image_quality_key, "high")
+
+    def test_pipeline_health_task_checks_text_and_generates_real_image(self) -> None:
+        project = NapkinArtProjectView(
+            folder=Path.cwd(),
+            name="Pipeline Test",
+            mode="illustrate",
+            chapter_title="Chapter 1",
+            input_text="A scene.",
+            passages=["A scene."],
+            vignettes=[VignetteView(1, "A scene.", "A scene.", "scene", "pending", False, False)],
+            vignette_count=1,
+        )
+        state = AppState(project=project, auto_queue_missing=False)
+        config = GlobalConfig()
+        fake_stats = type("Stats", (), {"tokens_per_second": 91.5})()
+        fake_llm = type(
+            "FakeLlm",
+            (),
+            {
+                "last_completion_stats": fake_stats,
+                "complete": lambda self, *args, **kwargs: (
+                    '{"subject":"red fox","object":"brass key","setting":"snowy stone bridge"}'
+                ),
+            },
+        )()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            old_home = os.environ.get("NAPKIN_ART_HOME")
+            os.environ["NAPKIN_ART_HOME"] = temp_dir
+            try:
+                def generate_test_image(**kwargs: object) -> Path:
+                    output_path = Path(kwargs["output_path"])
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    Image.new("RGB", (512, 512), (80, 120, 180)).save(output_path)
+                    callback = kwargs.get("progress_callback")
+                    if callable(callback):
+                        callback(ImageProgress("done", "Preview saved", 1, 1))
+                    return output_path
+
+                task = WorkerTask(
+                    kind="pipeline_health_test",
+                    payload={"pipeline_key": "flux2-klein-base-9b-qwen3-8b-fp8"},
+                )
+                with (
+                    patch("pipeline.model_lifecycle.runtime_config", return_value=config),
+                    patch("pipeline.llm.cached_text_llm", return_value=fake_llm),
+                    patch("pipeline.generation.generate_preview_to_file", side_effect=generate_test_image) as generate,
+                ):
+                    result = state._run_pipeline_health_test_task(task)
+
+                self.assertIsInstance(result, PipelineHealthTestResult)
+                self.assertEqual(result.text_tokens_per_second, 91.5)
+                self.assertEqual(result.image_stats["size"], (512, 512))
+                self.assertTrue(result.image_path.is_file())
+                self.assertEqual(generate.call_args.kwargs["steps"], 8)
+                self.assertEqual(generate.call_args.kwargs["width"], 512)
+            finally:
+                if old_home is None:
+                    os.environ.pop("NAPKIN_ART_HOME", None)
+                else:
+                    os.environ["NAPKIN_ART_HOME"] = old_home
+
+    def test_pipeline_health_request_queues_only_the_active_resident_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            old_home = os.environ.get("NAPKIN_ART_HOME")
+            os.environ["NAPKIN_ART_HOME"] = temp_dir
+            try:
+                project = NapkinArtProjectView(
+                    folder=Path(temp_dir),
+                    name="Pipeline Test",
+                    mode="illustrate",
+                    chapter_title="Chapter 1",
+                    input_text="A scene.",
+                    passages=["A scene."],
+                    vignettes=[VignetteView(1, "A scene.", "A scene.", "scene", "pending", False, False)],
+                    vignette_count=1,
+                )
+                state = AppState(project=project, auto_queue_missing=False)
+                worker = state._ensure_generation_worker()
+                config = GlobalConfig()
+                with (
+                    patch("pipeline.model_lifecycle.runtime_config", return_value=config),
+                    patch("pipeline.model_lifecycle.lifecycle_state", return_value="resident"),
+                    patch.object(worker, "start") as start,
+                ):
+                    self.assertTrue(state.request_pipeline_health_test())
+
+                self.assertEqual(worker.pending_count(), 1)
+                self.assertIsNotNone(state.pipeline_test_task_id)
+                start.assert_called_once_with()
             finally:
                 if old_home is None:
                     os.environ.pop("NAPKIN_ART_HOME", None)

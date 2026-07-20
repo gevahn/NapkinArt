@@ -143,6 +143,26 @@ class ImageQualityPreset:
     description: str
 
 
+@dataclass(frozen=True)
+class GenerationPipelinePreset:
+    """A tested, indivisible text-and-image model stack.
+
+    The individual preset keys remain implementation details so existing model
+    loaders and configuration files stay compatible.  User-facing selection is
+    intentionally made at this paired-pipeline level.
+    """
+
+    key: str
+    label: str
+    llm_preset_key: str
+    image_model_preset_key: str
+    quality_key: str
+    description: str
+    hardware: str
+    capabilities: tuple[str, ...]
+    health_test_steps: int
+
+
 LLM_MODEL_PRESETS: tuple[LlmModelPreset, ...] = (
     LlmModelPreset(
         key="flux2-qwen3-8b-shared",
@@ -323,6 +343,34 @@ IMAGE_QUALITY_PRESETS: tuple[ImageQualityPreset, ...] = (
 )
 
 
+GENERATION_PIPELINE_PRESETS: tuple[GenerationPipelinePreset, ...] = (
+    GenerationPipelinePreset(
+        key="flux2-klein-base-9b-qwen3-8b-fp8",
+        label="High - FLUX.2 Base 9B + Qwen3 8B",
+        llm_preset_key="flux2-qwen3-8b-shared",
+        image_model_preset_key="flux2-klein-base-9b-shared-qwen",
+        quality_key="high",
+        description=(
+            "Undistilled FP8 image generation paired with a resident native-FP8 Qwen3 text model."
+        ),
+        hardware="32 GB-class GPU recommended",
+        capabilities=("16K text context", "CFG", "LoRA/LoKr", "portrait references"),
+        health_test_steps=8,
+    ),
+    GenerationPipelinePreset(
+        key="flux2-klein-4b-qwen3-4b-int8",
+        label="Low - FLUX.2 4B + Qwen3 4B",
+        llm_preset_key="flux2-qwen3-4b-shared-int8",
+        image_model_preset_key="flux2-klein-4b-int8",
+        quality_key="low",
+        description="Distilled INT8 image generation paired with its resident INT8 Qwen3 text model.",
+        hardware="12-16 GB GPU; conservative resolutions on 12 GB",
+        capabilities=("4K text context", "few-step generation", "portrait references"),
+        health_test_steps=4,
+    ),
+)
+
+
 def _normalized_path(value: str | None) -> str:
     if not value:
         return ""
@@ -354,6 +402,30 @@ def get_image_model_preset(key: str) -> ImageModelPreset | None:
         if preset.key == key:
             return preset
     return None
+
+
+def get_llm_model_preset(key: str) -> LlmModelPreset | None:
+    for preset in LLM_MODEL_PRESETS:
+        if preset.key == key:
+            return preset
+    return None
+
+
+def get_generation_pipeline_preset(key: str) -> GenerationPipelinePreset | None:
+    for preset in GENERATION_PIPELINE_PRESETS:
+        if preset.key == key:
+            return preset
+    return None
+
+
+def generation_pipeline_configs(
+    preset: GenerationPipelinePreset,
+) -> tuple[LlmConfig, ImageBackendConfig]:
+    llm_preset = get_llm_model_preset(preset.llm_preset_key)
+    image_preset = get_image_model_preset(preset.image_model_preset_key)
+    if llm_preset is None or image_preset is None:
+        raise ValueError(f"Generation pipeline '{preset.key}' refers to a missing component preset.")
+    return llm_preset.to_config(), image_preset.to_config()
 
 
 def get_image_quality_preset(key: str) -> ImageQualityPreset | None:
@@ -399,6 +471,26 @@ def find_image_quality_preset(config: ImageBackendConfig) -> ImageQualityPreset 
     return None
 
 
+def find_generation_pipeline_preset(
+    llm: LlmConfig,
+    image_backend: ImageBackendConfig,
+) -> GenerationPipelinePreset | None:
+    for preset in GENERATION_PIPELINE_PRESETS:
+        preset_llm, preset_image = generation_pipeline_configs(preset)
+        if (
+            preset_llm.backend == llm.backend
+            and _normalized_path(preset_llm.model_path) == _normalized_path(llm.model_path)
+            and preset_llm.n_ctx == llm.n_ctx
+            and preset_llm.n_gpu_layers == llm.n_gpu_layers
+            and preset_image.type == image_backend.type
+            and _normalized_path(preset_image.model_path) == _normalized_path(image_backend.model_path)
+            and _normalized_path(preset_image.transformer_path)
+            == _normalized_path(image_backend.transformer_path)
+        ):
+            return preset
+    return None
+
+
 def default_shared_llm_config() -> LlmConfig:
     return LlmConfig(
         backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
@@ -420,27 +512,41 @@ def default_shared_image_backend_config() -> ImageBackendConfig:
 class GlobalConfig:
     llm: LlmConfig = field(default_factory=default_shared_llm_config)
     image_backend: ImageBackendConfig = field(default_factory=default_shared_image_backend_config)
+    pipeline_key: str | None = None
     ui: UiConfig = field(default_factory=UiConfig)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "GlobalConfig":
         data = data or {}
+        llm = LlmConfig.from_dict(data["llm"]) if "llm" in data else default_shared_llm_config()
+        image_backend = (
+            ImageBackendConfig.from_dict(data["image_backend"])
+            if "image_backend" in data
+            else default_shared_image_backend_config()
+        )
+        declared_pipeline = str(data.get("pipeline_key") or "").strip() or None
+        matched_pipeline = find_generation_pipeline_preset(llm, image_backend)
+        pipeline_key = (
+            declared_pipeline
+            if matched_pipeline is not None and declared_pipeline == matched_pipeline.key
+            else matched_pipeline.key if matched_pipeline is not None else None
+        )
         return cls(
-            llm=LlmConfig.from_dict(data["llm"]) if "llm" in data else default_shared_llm_config(),
-            image_backend=(
-                ImageBackendConfig.from_dict(data["image_backend"])
-                if "image_backend" in data
-                else default_shared_image_backend_config()
-            ),
+            llm=llm,
+            image_backend=image_backend,
+            pipeline_key=pipeline_key,
             ui=UiConfig.from_dict(data.get("ui")),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "llm": self.llm.to_dict(),
             "image_backend": self.image_backend.to_dict(),
             "ui": self.ui.to_dict(),
         }
+        if self.pipeline_key:
+            payload["pipeline_key"] = self.pipeline_key
+        return payload
 
 
 def load_global_config() -> GlobalConfig:

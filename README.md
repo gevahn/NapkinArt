@@ -40,6 +40,12 @@ text, image, portrait, animation, and project-navigation actions do not swap
 models in or out of GPU memory. Model-setting changes are saved for the next
 launch, and shutdown is the normal model-unload boundary.
 
+**Settings > Generation pipeline** selects the complete tested pair rather than
+mixing independent text and image checkpoints. **Test Active Pipeline** runs a
+small structured-reading check and a real 512 x 512 image through the already
+resident models, reporting text speed and image time without changing model
+residency.
+
 The Base workflow favors image quality and LoRA/LoKR fidelity. Projects use CFG,
 25 denoising steps by default (up to 50), resolutions up to roughly 2 megapixels,
 and a ComfyUI-compatible `res_multistep` sampler by default; Flow-match Euler is
@@ -84,12 +90,13 @@ slower even when it does not fail outright. The roughly 2-megapixel option is a
 High/32 GB-class expectation, not a Low/12 GB target.
 
 The downloader stores weights under `~/.napkin-art/models` and writes the selected
-paths to `~/.napkin-art/models.json`. Napkin Art is not locked to these recommendations:
-most compatible GGUF chat models, Transformers causal-language-model folders,
-Diffusers-style FLUX or Stable Diffusion folders, and supported SDXL
-`.safetensors` checkpoints can be selected in **Settings > Models**. A model
-still has to match one of Napkin Art's implemented loaders; not every architecture,
-quantization, or adapter combination has been tested.
+paths to `~/.napkin-art/models.json`. The app presents registered generation
+pipelines: each one must provide both a capable generative LLM and a compatible
+image generator through a tested Napkin Art adapter. This keeps model residency,
+prompt behavior, conditioning, quantization, and adapter support coherent. New
+families such as a Qwen-plus-Krea stack can be added as complete pipeline adapters;
+an arbitrary standalone checkpoint is not treated as interchangeable with one
+component of a supported pair.
 
 Model weights retain their own licenses and usage terms. Napkin Art's MIT License
 covers the application source, not separately downloaded models. See

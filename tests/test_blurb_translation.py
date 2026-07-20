@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,9 @@ from models.config import (
 from pipeline import llm as llm_module
 from pipeline.preview_pipeline import (
     PreviewTextBatchRequest,
+    _coerce_batch_scene_payloads,
+    _format_text_eta,
+    _text_progress_metrics_suffix,
     bible_context_for_scene,
     bible_prompt_terms,
     blurb_to_fallback_prompt,
@@ -35,6 +39,7 @@ from pipeline.preview_pipeline import (
     preview_llm_cache_is_loaded,
     remove_desired_terms_from_negative_prompt,
     run_preview_pipeline,
+    scene_continuity_prose,
     scene_aspect_ratio_from_prompt,
     scene_resolution_for_aspect,
     strengthen_prompt_style,
@@ -47,6 +52,39 @@ from pipeline.preview_pipeline import (
 
 
 class BlurbTranslationTests(unittest.TestCase):
+    def test_scene_payload_flattens_list_fields_before_flux_prompting(self) -> None:
+        payloads = _coerce_batch_scene_payloads(
+            {
+                "scenes": [
+                    {
+                        "index": 0,
+                        "aspect_ratio": "portrait",
+                        "blurb": ["Victor bends over the workbench.", "The apparatus begins to glow."],
+                        "positive_prompt": [
+                            "Victor bends over a crowded workbench",
+                            "blue electrical light silhouettes his hands",
+                        ],
+                        "animation_prompt": ["Keep the camera fixed", "pulse the blue light gently"],
+                    }
+                ]
+            }
+        )
+
+        result = payloads[0]
+        self.assertIn("Victor bends over the workbench", result["blurb"])
+        self.assertIn("blue electrical light", result["positive_prompt"])
+        self.assertNotIn("[", result["positive_prompt"])
+        self.assertNotIn("'", result["positive_prompt"])
+        self.assertIn("pulse the blue light gently", result["animation_prompt"])
+
+    def test_text_progress_metrics_include_rate_and_upper_bound_eta(self) -> None:
+        self.assertEqual(_format_text_eta(75.2), "1m 16s")
+        self.assertEqual(
+            _text_progress_metrics_suffix(240, 10.0, 120),
+            " - 24.0 tok/s - ETA up to 5s",
+        )
+        self.assertEqual(_text_progress_metrics_suffix(0, 10.0, 120), "")
+
     def test_paired_shared_qwen_never_requires_text_image_eviction(self) -> None:
         llm = LlmConfig(
             backend=SHARED_FLUX2_QWEN_LLM_BACKEND,
@@ -564,6 +602,81 @@ class BlurbTranslationTests(unittest.TestCase):
             )
         )
         self.assertTrue(any(phase == "text_done" and current == 100 for _, phase, _, current, _ in progress_events))
+
+    def test_multichunk_text_progress_stays_live_until_real_finalization(self) -> None:
+        class FakeParallelLLM:
+            supports_parallel_completions = True
+
+            @staticmethod
+            def _output(prompt: str) -> str:
+                match = re.search(r"Scene index:\s*(\d+)", prompt)
+                index = int(match.group(1)) if match else 0
+                return (
+                    '{"scenes":[{"index":' + str(index) + ','
+                    '"aspect_ratio":"landscape",'
+                    '"blurb":"A traveler crosses the old stone bridge beneath pale winter dawn light.",'
+                    '"positive_prompt":"A traveler crosses an old stone bridge beneath pale winter dawn light. '
+                    'Their full body leans into the wind while one hand holds a brass key. Snow covers the '
+                    'riverbanks and distant trees in a cinematic painterly book illustration.",'
+                    '"animation_prompt":"Snow drifts slowly across the bridge."}]}'
+                )
+
+            def complete_batch(self, prompts: list[str], *, max_tokens: int, progress_callback=None, **_kwargs):
+                budget = max_tokens * len(prompts)
+                if progress_callback is not None:
+                    progress_callback(budget // 2, budget)
+                    progress_callback(budget, budget)
+                return [self._output(prompt) for prompt in prompts]
+
+            def complete(self, prompt: str, *, max_tokens: int, progress_callback=None, **_kwargs) -> str:
+                if progress_callback is not None:
+                    progress_callback(max_tokens // 2, max_tokens)
+                    progress_callback(max_tokens, max_tokens)
+                return self._output(prompt)
+
+        requests = [
+            PreviewTextBatchRequest(
+                index=index,
+                passage=f"Traveler {index} crossed the bridge with a key.",
+                fallback_prompt=f"Traveler {index} on a bridge, painterly illustration",
+            )
+            for index in range(5)
+        ]
+        progress_events: list[tuple[int, str, str, int | None]] = []
+        config = GlobalConfig(
+            llm=LlmConfig(n_ctx=4096),
+            image_backend=ImageBackendConfig(type="sd_local"),
+        )
+        with patch("pipeline.preview_pipeline.load_global_config", return_value=config):
+            results = prepare_preview_text_batch(
+                requests,
+                bible=self._frankenstein_bible(),
+                llm=FakeParallelLLM(),
+                progress_callback=lambda index, progress: progress_events.append(
+                    (index, progress.phase, progress.label, progress.current)
+                ),
+            )
+
+        self.assertEqual(sorted(results), list(range(5)))
+        first_scene_events = [event for event in progress_events if event[0] == 0]
+        self.assertTrue(any("Writing scenes 5-5 of 5" in event[2] for event in first_scene_events))
+        finalization_position = next(
+            position for position, event in enumerate(first_scene_events) if event[1] == "llm_finalize"
+        )
+        last_render_position = max(
+            position
+            for position, event in enumerate(first_scene_events)
+            if event[1] in {"llm_render", "llm_render_done"}
+        )
+        self.assertGreater(finalization_position, last_render_position)
+        self.assertIn("1/5", first_scene_events[finalization_position][2])
+        tracked_progress = [
+            int(event[3])
+            for event in first_scene_events
+            if event[3] is not None
+            and event[1] in {"llm_render", "llm_render_done", "llm_finalize", "text_done"}
+        ]
+        self.assertEqual(tracked_progress, sorted(tracked_progress))
 
     def test_shared_scene_text_uses_one_parallel_sequence_per_scene(self) -> None:
         class FakeParallelLLM:
@@ -1401,6 +1514,28 @@ class BlurbTranslationTests(unittest.TestCase):
         self.assertIn("dark braided hair", context)
         self.assertNotIn("A young woman", context)
         self.assertEqual(context.count("Sophie"), 1)
+
+    def test_body_traits_are_a_separate_scene_continuity_constraint(self) -> None:
+        bible = self._frankenstein_bible()
+        bible.characters["sophie"] = Character(
+            id="sophie",
+            display_name="Sophie",
+            approximate_age="young adult",
+            body_build="slim",
+            body_features="hooked left hand, muscular legs",
+            hair="dark braided hair",
+        )
+
+        continuity = scene_continuity_prose(
+            bible,
+            "Sophie crosses the courtyard.",
+            ["sophie"],
+            scene_prompt="Sophie crosses a moonlit courtyard.",
+        )
+
+        self.assertIn("Sophie has slim build, hooked left hand, muscular legs.", continuity)
+        self.assertIn("dark braided hair", continuity)
+        self.assertNotIn("hooked left hand", bible.characters["sophie"].appearance_prompt(include_body=False))
 
     def test_style_anchor_terms_are_one_canonical_project_contract(self) -> None:
         anchor = style_anchor_terms(self._frankenstein_bible())

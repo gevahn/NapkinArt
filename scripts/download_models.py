@@ -20,6 +20,7 @@ from models.config import (
     SHARED_FLUX2_QWEN_LLM_BACKEND,
     ImageBackendConfig,
     LlmConfig,
+    find_generation_pipeline_preset,
     load_global_config,
     napkin_art_home,
     save_global_config,
@@ -801,6 +802,8 @@ def main() -> int:
                 n_ctx=4096 if args.image_backend == "flux2-klein-4b-int8" else 16384,
                 n_gpu_layers=-1,
             )
+    pipeline = find_generation_pipeline_preset(config.llm, config.image_backend)
+    config.pipeline_key = pipeline.key if pipeline is not None else None
     save_global_config(config)
     print(f"Wrote config: {home / 'models.json'}")
     return 0

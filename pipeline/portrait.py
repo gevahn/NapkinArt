@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import secrets
 import shutil
 import uuid
 
@@ -14,6 +15,12 @@ from pipeline.preview_pipeline import normalize_flux_prompt_prose
 PORTRAIT_SIZE = 128
 PORTRAIT_COUNT = 4
 PORTRAIT_STEPS = 25
+PORTRAIT_MAX_SEED = 2_147_483_647
+
+
+def random_portrait_seed() -> int:
+    """Return a fresh positive seed for one portrait-generation request."""
+    return secrets.randbelow(PORTRAIT_MAX_SEED) + 1
 
 
 @dataclass(frozen=True)
