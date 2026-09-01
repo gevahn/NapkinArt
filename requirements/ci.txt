@@ -1,5 +1,5 @@
 # Runtime dependencies imported by the unit test suite, without platform llama.cpp.
-pip==26.1.2
+pip==26.2
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.9.1+cpu
 -r common.txt
